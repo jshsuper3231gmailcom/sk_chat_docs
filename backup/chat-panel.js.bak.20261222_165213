@@ -1,0 +1,578 @@
+/*
+ * ② 채팅 (F-09 4장). 고객 전체 이력 + 상담 건 구분선, 보고 있는 직원, 전송(F-06 3-3 규칙), 읽음, 상담 종료.
+ *   Consult.chat.open(customerId, panel, { caseId, msgId })   panel = /admin/api/customers/{id} 응답
+ *   Consult.chat.updatePanel(panel)    상담 이력(구분선용 firstMsgId/closeType)·열린 건 갱신
+ *   Consult.chat.jumpTo(msgId)         해당 메시지 위치로 (anchor 조회)
+ *   Consult.chat.close(text)           비우고 안내 문구 (권한 상실 등)
+ *   Consult.chat.onAck(data) / onSendError(data) / resync()
+ *   Consult.chat.onPresence = function (presence) {}   (consult-main이 패널 접속 상태에 연결)
+ *   Consult.chat.context()       { customerName, assigneeName } — 상용구 치환용 (F-13)
+ *   Consult.chat.refreshInput()  입력창 값을 바꾼 뒤 글자 수·전송 버튼 갱신
+ * 고객 사진(F-18 3-2): 썸네일 → 클릭 시 원본 모달(#photoModal) + 다운로드. 원본 열람·다운로드는 서버가 감사 로그 기록
+ */
+(function (window, document, Admin, C) {
+  'use strict';
+
+  var MAX_LEN = 1000;
+  var ACK_TIMEOUT_MS = 10000;
+  var NEAR_PX = 80;
+  var READ_DEBOUNCE_MS = 1000;
+  var PHOTO_BOX = 240; // 썸네일 표시 최대 크기(px)
+
+  var emptyEl = C.$('chatEmpty');
+  var emptyTitleEl = emptyEl.querySelector('.empty-title');
+  var emptyTextEl = emptyEl.querySelector('.empty-text');
+  var EMPTY_TEXT = emptyTextEl.textContent;
+  var bodyEl = C.$('chatBody');
+  var listEl = C.$('chatMessages');
+  var input = C.$('chatInput');
+  var sendBtn = C.$('chatSend');
+  var closeBtn = C.$('chatClose');
+  var counter = C.$('chatCounter');
+  var newMsgBtn = C.$('chatNewMsg');
+  var hintEl = C.$('chatNewCaseHint');
+
+  var s = null;          // 현재 고객 상태
+  var roomSub = null;
+  var readTimer = null;
+  var closeModal = null;
+  var photoModal = null;
+  var photo = null; // 모달에 연 사진 { attachId, msgId }
+  var api = C.chat = { onPresence: function () { } };
+
+  function fresh(customerId) {
+    return {
+      customerId: customerId, items: [], byId: {}, pending: [], hasMoreBefore: false, hasMoreAfter: false,
+      custLastRead: 0, lastSentRead: 0, cases: {}, openCase: null, title: '', customerName: '', assigneeName: null,
+      anchor: null, loadingOlder: false,
+      loadingNewer: false,
+      thumbs: {} // attachId → 썸네일 노드. 응답이 no-store라 다시 그릴 때 재요청하지 않게 재사용
+
+    };
+  }
+
+  // ---------------------------------------------------------------- 조회
+
+  function history(query) {
+    return Admin.api('GET', '/admin/api/customers/' + s.customerId + '/messages' + (query ? '?' + query : ''));
+  }
+
+  function merge(messages) {
+    var added = 0;
+    (messages || []).forEach(function (m) {
+      if (s.byId[m.msgId]) return;
+      s.byId[m.msgId] = m;
+      s.items.push(m);
+      added++;
+      if (m.senderType === 'MANAGER' && m.clientMsgId) removePending(m.clientMsgId);
+    });
+    if (added) s.items.sort(function (a, b) { return a.msgId - b.msgId; });
+    return added;
+  }
+
+  function applyRead(h) {
+    if (h && typeof h.custLastReadMsgId === 'number') s.custLastRead = Math.max(s.custLastRead, h.custLastReadMsgId);
+  }
+
+  function resetItems() {
+    s.items = [];
+    s.byId = {};
+  }
+
+  /** 최신 50건 또는 anchor(msgId) 주변 */
+  function loadInitial(anchorMsgId) {
+    var cid = s.customerId;
+    resetItems();
+    s.anchor = anchorMsgId || null;
+    return history(anchorMsgId ? 'anchorMsgId=' + anchorMsgId : '').then(function (h) {
+      if (!s || s.customerId !== cid) return;
+      merge(h.messages);
+      s.hasMoreBefore = h.hasMoreBefore;
+      s.hasMoreAfter = h.hasMoreAfter;
+      applyRead(h);
+      render();
+      if (anchorMsgId) scrollToAnchor(); else scrollToBottom();
+      scheduleRead();
+    });
+  }
+
+  function loadOlder() {
+    if (!s || s.loadingOlder || !s.hasMoreBefore || !s.items.length) return;
+    var cid = s.customerId;
+    s.loadingOlder = true;
+    history('beforeId=' + s.items[0].msgId).then(function (h) {
+      if (!s || s.customerId !== cid) return;
+      var before = listEl.scrollHeight;
+      var top = listEl.scrollTop;
+      merge(h.messages);
+      s.hasMoreBefore = h.hasMoreBefore;
+      render();
+      listEl.scrollTop = top + (listEl.scrollHeight - before);
+    }).catch(function () { }).then(function () { if (s) s.loadingOlder = false; });
+  }
+
+  /** anchor 이후 또는 재연결 시 놓친 메시지 */
+  function loadNewer(force) {
+    if (!s || s.loadingNewer || (!force && !s.hasMoreAfter) || !s.items.length) return Promise.resolve();
+    var cid = s.customerId;
+    var wasBottom = nearBottom();
+    s.loadingNewer = true;
+    return history('afterId=' + s.items[s.items.length - 1].msgId).then(function (h) {
+      if (!s || s.customerId !== cid) return;
+      var added = merge(h.messages);
+      s.hasMoreAfter = h.hasMoreAfter;
+      applyRead(h);
+      render();
+      if (added && force) {
+        if (wasBottom) scrollToBottom(); else newMsgBtn.hidden = false;
+      }
+      scheduleRead();
+    }).catch(function () { }).then(function () { if (s) s.loadingNewer = false; });
+  }
+
+  // ---------------------------------------------------------------- 렌더링
+
+  function nearBottom() {
+    return listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < NEAR_PX;
+  }
+
+  function scrollToBottom() {
+    listEl.scrollTop = listEl.scrollHeight;
+    newMsgBtn.hidden = true;
+  }
+
+  function scrollToAnchor() {
+    var el = listEl.querySelector('[data-msg-id="' + s.anchor + '"]');
+    if (el) el.scrollIntoView({ block: 'center' });
+  }
+
+  function divider(text) {
+    return C.el('div', 'cm-divider', text);
+  }
+
+  function render() {
+    var frag = document.createDocumentFragment();
+    var prevCase = null;
+    s.items.forEach(function (m, i) {
+      var info = s.cases[m.caseId];
+      // 건 시작: 그 건의 첫 메시지이거나, 이전 메시지와 건이 바뀐 지점 (목록 맨 앞은 첫 메시지일 때만)
+      var isFirst = info ? info.firstMsgId === m.msgId : (i > 0 && prevCase !== m.caseId);
+      if (isFirst || (i > 0 && prevCase !== m.caseId)) {
+        frag.appendChild(divider(C.date(m.createdAt) + ' 상담 #' + m.caseId + ' 시작'));
+      }
+      prevCase = m.caseId;
+      frag.appendChild(renderMessage(m));
+      if (m.senderType === 'SYSTEM' && m.systemType === 'CASE_CLOSED') {
+        var ct = info && info.closeType ? ' (' + (C.CLOSE_LABEL[info.closeType] || info.closeType) + ')' : '';
+        frag.appendChild(divider('상담 #' + m.caseId + ' 종료' + ct));
+      }
+    });
+    s.pending.forEach(function (p) { frag.appendChild(renderPending(p)); });
+    C.clear(listEl);
+    listEl.appendChild(frag);
+  }
+
+  function renderMessage(m) {
+    if (m.senderType === 'SYSTEM') {
+      var sys = C.el('div', 'cm-system', '시스템: ' + m.content);
+      sys.dataset.msgId = m.msgId;
+      return sys;
+    }
+    var mine = m.senderType === 'MANAGER';
+    var wrap = C.el('div', 'cm-msg ' + (mine ? 'manager' : 'customer'));
+    if (m.msgId === s.anchor) wrap.classList.add('anchor');
+    wrap.dataset.msgId = m.msgId;
+    wrap.appendChild(C.el('div', 'who', mine ? (m.senderName || '') : '[고객] ' + (m.senderName || '')));
+    var row = C.el('div', 'cm-row');
+    row.appendChild(m.msgType === 'IMAGE' ? photoNode(m) : C.el('div', 'bubble', m.content));
+    var meta = C.el('div', 'meta');
+    if (mine && m.msgId <= s.custLastRead) meta.appendChild(C.el('span', 'read', '읽음'));
+    meta.appendChild(C.el('span', null, C.time(m.createdAt)));
+    row.appendChild(meta);
+    wrap.appendChild(row);
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- 사진 (F-18 3-2)
+
+  function photoNone(text) {
+    return C.el('div', 'cm-photo-none', text);
+  }
+
+  function photoNode(m) {
+    var a = m.attachment;
+    if (!a) return photoNone('사진');
+    if (a.expired) return photoNone('보관 기간이 지난 사진입니다');
+    var node = s.thumbs[a.attachId];
+    if (node) return node;
+    node = C.el('button', 'cm-photo');
+    node.type = 'button';
+    node.title = '원본 보기';
+    var img = document.createElement('img');
+    var r = Math.min(1, PHOTO_BOX / Math.max(a.width, a.height));
+    img.width = Math.max(1, Math.round(a.width * r));
+    img.height = Math.max(1, Math.round(a.height * r));
+    img.alt = '고객 사진';
+    img.loading = 'lazy';
+    var thumbs = s.thumbs;
+    img.onerror = function () {
+      var none = photoNone('사진을 불러올 수 없습니다');
+      thumbs[a.attachId] = none;
+      if (node.parentNode) node.parentNode.replaceChild(none, node);
+    };
+    img.src = Admin.url('/admin/api/attachments/' + a.attachId + '/thumb');
+    node.appendChild(img);
+    node.addEventListener('click', function () { openPhoto(a.attachId, m.msgId); });
+    s.thumbs[a.attachId] = node;
+    return node;
+  }
+
+  function openPhoto(attachId, msgId) {
+    if (!photoModal) return;
+    photo = { attachId: attachId, msgId: msgId };
+    var img = C.$('photoOriginal');
+    C.$('photoError').hidden = true;
+    img.hidden = false;
+    img.src = Admin.url('/admin/api/attachments/' + attachId + '/original'); // 열람 감사 로그
+    photoModal.show();
+  }
+
+  /** 오류를 토스트로 보여주려고 fetch → blob → 링크 클릭 (a[href]면 오류 JSON이 파일로 저장됨) */
+  function downloadPhoto() {
+    if (!photo) return;
+    var btn = C.$('photoDownload');
+    var cur = photo;
+    btn.disabled = true;
+    fetch(Admin.url('/admin/api/attachments/' + cur.attachId + '/download'), { credentials: 'same-origin' })
+      .then(function (res) {
+        if (res.status === 401) {
+          window.location.href = Admin.url('/admin/login?expired');
+          return null;
+        }
+        if (!res.ok) {
+          return res.json().catch(function () { return null; }).then(function (d) {
+            Admin.toast(d && d.message ? d.message : '사진을 내려받지 못했습니다.', 'error');
+            return null;
+          });
+        }
+        var cd = res.headers.get('Content-Disposition') || '';
+        var m = /filename="([^"]+)"/.exec(cd);
+        var name = m ? m[1] : 'chat_' + cur.msgId + '.jpg';
+        return res.blob().then(function (b) {
+          var a = document.createElement('a');
+          a.href = URL.createObjectURL(b);
+          a.download = name;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+          return null;
+        });
+      }, function () { Admin.toast('서버에 연결할 수 없습니다.', 'error'); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function renderPending(p) {
+    var wrap = C.el('div', 'cm-msg manager ' + p.status);
+    var row = C.el('div', 'cm-row');
+    row.appendChild(C.el('div', 'bubble', p.content));
+    var meta = C.el('div', 'meta');
+    if (p.status === 'sending') meta.appendChild(C.el('span', null, '전송 중'));
+    row.appendChild(meta);
+    wrap.appendChild(row);
+    if (p.status === 'failed') {
+      var fail = C.el('div', 'fail');
+      fail.appendChild(C.el('span', null, '전송 실패'));
+      var retry = C.el('button', 'btn btn-link btn-sm p-0', '재전송');
+      retry.type = 'button';
+      retry.addEventListener('click', function () { send(p); });
+      var del = C.el('button', 'btn btn-link btn-sm p-0 text-danger', '삭제');
+      del.type = 'button';
+      del.addEventListener('click', function () { removePending(p.clientMsgId); render(); });
+      fail.appendChild(retry);
+      fail.appendChild(del);
+      wrap.appendChild(fail);
+    }
+    return wrap;
+  }
+
+  function renderHeader() {
+    C.$('chatTitle').textContent = s.title;
+    var badge = C.$('chatStatus');
+    if (s.openCase) {
+      badge.className = 'badge ' + C.STATUS_BADGE[s.openCase.status];
+      badge.textContent = C.STATUS_LABEL[s.openCase.status];
+    } else {
+      badge.className = 'badge text-bg-light border';
+      badge.textContent = '열린 상담 없음';
+    }
+    closeBtn.disabled = !s.openCase;
+    hintEl.hidden = !!s.openCase;
+  }
+
+  function renderViewers(viewers) {
+    var el = C.$('chatViewers');
+    var others = (viewers || []).filter(function (v) { return v.managerId !== C.me.id; });
+    el.hidden = others.length === 0;
+    el.textContent = others.length ? '👁 ' + others.map(function (v) { return v.name; }).join(', ') + ' 님도 보고 있습니다' : '';
+  }
+
+  // ---------------------------------------------------------------- 전송 (F-06 3-3과 같은 규칙)
+
+  function updateInput() {
+    var n = C.codePoints(input.value);
+    counter.textContent = n + '/' + MAX_LEN;
+    counter.classList.toggle('consult-counter-over', n > MAX_LEN);
+    sendBtn.disabled = !s || input.value.trim().length === 0 || n > MAX_LEN;
+  }
+
+  function findPending(id) {
+    if (!s) return null;
+    for (var i = 0; i < s.pending.length; i++) if (s.pending[i].clientMsgId === id) return s.pending[i];
+    return null;
+  }
+
+  function removePending(id) {
+    var p = findPending(id);
+    if (p) {
+      clearTimeout(p.timer);
+      s.pending = s.pending.filter(function (x) { return x !== p; });
+    }
+  }
+
+  function markFailed(p) {
+    clearTimeout(p.timer);
+    p.status = 'failed';
+    if (s && s.pending.indexOf(p) >= 0) render();
+  }
+
+  function send(p) {
+    p.status = 'sending';
+    clearTimeout(p.timer);
+    var ok = Admin.socket && Admin.socket.publish('/app/admin/send',
+      { customerId: s.customerId, clientMsgId: p.clientMsgId, content: p.content });
+    if (!ok) {
+      markFailed(p);
+      return;
+    }
+    p.timer = setTimeout(function () { markFailed(p); }, ACK_TIMEOUT_MS);
+    render();
+    scrollToBottom();
+  }
+
+  function onSend() {
+    if (!s) return;
+    var text = input.value;
+    if (!text.trim() || C.codePoints(text) > MAX_LEN) return;
+    if (s.hasMoreAfter) { // 과거 위치를 보는 중이면 최신으로 이동 후 전송
+      loadInitial(null);
+    }
+    var p = { clientMsgId: C.uuid(), content: text, status: 'sending', timer: null };
+    s.pending.push(p);
+    input.value = '';
+    updateInput();
+    send(p);
+  }
+
+  api.onAck = function (d) {
+    var p = findPending(d.clientMsgId);
+    if (!p) return;
+    removePending(d.clientMsgId);
+    render(); // MESSAGE(대화방)로 본문이 오므로 여기서는 전송 중 표시만 제거. 아직 안 왔으면 afterId로 보충
+    if (!s.byId[d.msgId]) loadNewer(true);
+  };
+
+  api.onSendError = function (d) {
+    var p = findPending(d.clientMsgId);
+    if (!p) return;
+    if (d.code === 'MESSAGE_TOO_LONG' || d.code === 'MESSAGE_EMPTY') {
+      removePending(d.clientMsgId);
+      render();
+      Admin.toast(d.message || '메시지를 확인해 주세요.', 'error');
+    } else {
+      markFailed(p);
+      if (d.code === 'FORBIDDEN') Admin.toast(d.message || '권한이 없습니다.', 'error');
+    }
+  };
+
+  // ---------------------------------------------------------------- 대화방 이벤트
+
+  function onRoomEvent(ev) {
+    if (!s) return;
+    var d = ev.data || {};
+    switch (ev.type) {
+      case 'MESSAGE': {
+        if (s.hasMoreAfter) { // 과거 위치 보는 중: 이어 붙이지 않고 버튼으로 최신 이동
+          newMsgBtn.hidden = false;
+          break;
+        }
+        var wasBottom = nearBottom();
+        var mine = d.senderType === 'MANAGER' && findPending(d.clientMsgId);
+        if (merge([d])) {
+          render();
+          if (wasBottom || mine) scrollToBottom(); else newMsgBtn.hidden = false;
+          scheduleRead();
+        }
+        break;
+      }
+      case 'READ':
+        if (d.readerType === 'CUSTOMER' && d.lastReadMsgId > s.custLastRead) {
+          s.custLastRead = d.lastReadMsgId;
+          render();
+        }
+        break;
+      case 'CASE_STATUS':
+        s.openCase = d.status === 'CLOSED' ? null : { caseId: d.caseId, status: d.status };
+        if (d.status === 'CLOSED' && s.cases[d.caseId]) s.cases[d.caseId].closeType = d.closeType;
+        renderHeader();
+        render();
+        if (C.panel) C.panel.refresh();
+        break;
+      case 'PRESENCE':
+        renderViewers(d.viewers);
+        api.onPresence(d);
+        break;
+      case 'ASSIGNEE_CHANGED':
+        if (C.panel) C.panel.refresh();
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------- 읽음 (F-09 4-2)
+
+  function scheduleRead() {
+    clearTimeout(readTimer);
+    readTimer = setTimeout(sendRead, READ_DEBOUNCE_MS);
+  }
+
+  function sendRead() {
+    if (!s || document.visibilityState !== 'visible' || s.hasMoreAfter || !s.items.length) return;
+    if (!nearBottom()) return; // 최신 메시지가 화면에 보일 때만
+    var max = s.items[s.items.length - 1].msgId;
+    if (max > s.lastSentRead && Admin.socket && Admin.socket.publish('/app/admin/read',
+      { customerId: s.customerId, lastReadMsgId: max })) {
+      s.lastSentRead = max;
+    }
+  }
+
+  // ---------------------------------------------------------------- 공개 API
+
+  api.updatePanel = function (panel) {
+    if (!s || !panel || panel.customerId !== s.customerId) return;
+    s.title = panel.customerName + ' (' + panel.mtsId + ')';
+    s.customerName = panel.customerName;
+    s.assigneeName = panel.assignee ? panel.assignee.name : null;
+    s.openCase = panel.openCase;
+    s.cases = {};
+    (panel.cases || []).forEach(function (c) { s.cases[c.caseId] = c; });
+    renderHeader();
+    render();
+  };
+
+  api.open = function (customerId, panel, opts) {
+    api.close();
+    s = fresh(customerId);
+    emptyEl.hidden = true;
+    bodyEl.hidden = false;
+    renderViewers([]);
+    api.updatePanel(panel);
+    input.value = '';
+    updateInput();
+    if (C.canned) C.canned.reset();
+    if (Admin.socket) roomSub = Admin.socket.subscribe('/topic/room.' + customerId, onRoomEvent);
+    var anchor = opts && opts.msgId ? Number(opts.msgId) : null;
+    if (!anchor && opts && opts.caseId && s.cases[opts.caseId]) anchor = s.cases[opts.caseId].firstMsgId;
+    return loadInitial(anchor);
+  };
+
+  api.jumpTo = function (msgId) {
+    if (s && msgId) loadInitial(Number(msgId));
+  };
+
+  api.close = function (text) {
+    if (roomSub) {
+      roomSub.unsubscribe();
+      roomSub = null;
+    }
+    if (s) s.pending.forEach(function (p) { clearTimeout(p.timer); });
+    s = null;
+    clearTimeout(readTimer);
+    bodyEl.hidden = true;
+    emptyEl.hidden = false;
+    // 빈 화면은 아이콘·제목을 두고 문구만 바꾼다. 권한 없음 등 안내 문구일 때는 "선택된 상담이 없습니다" 제목을 숨김
+    emptyTitleEl.hidden = !!text;
+    emptyTextEl.textContent = text || EMPTY_TEXT;
+  };
+
+  api.current = function () { return s ? s.customerId : null; };
+
+  api.context = function () {
+    return s ? { customerName: s.customerName, assigneeName: s.assigneeName } : {};
+  };
+
+  api.refreshInput = updateInput;
+
+  /** 재연결 시 놓친 메시지 */
+  api.resync = function () {
+    if (s && !s.hasMoreAfter) loadNewer(true);
+  };
+
+  function confirmClose() {
+    if (!s || !s.openCase) return;
+    var caseId = s.openCase.caseId;
+    closeModal.hide();
+    Admin.api('POST', '/admin/api/cases/' + caseId + '/close').then(function () {
+      Admin.toast('상담을 종료했습니다.');
+    }, function () {
+      if (C.panel) C.panel.refresh(); // 409(이미 종료) 등: 토스트는 Admin.api가 표시, 상태 갱신
+    });
+  }
+
+  function init() {
+    input.addEventListener('input', updateInput);
+    input.addEventListener('keydown', function (e) {
+      if (C.canned && C.canned.onKeyDown(e)) return; // "/" 단축 검색 목록이 열려 있으면 Enter는 확정 (F-13 3-2)
+      // Enter 전송, Shift+Enter 줄바꿈. 한글 조합 중 Enter는 무시 (IME)
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        onSend();
+      }
+    });
+    sendBtn.addEventListener('click', onSend);
+    newMsgBtn.addEventListener('click', function () {
+      if (s && s.hasMoreAfter) loadInitial(null); else scrollToBottom();
+    });
+    listEl.addEventListener('scroll', function () {
+      if (!s) return;
+      if (listEl.scrollTop < 100) loadOlder();
+      if (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 100) loadNewer(false);
+      if (nearBottom()) {
+        if (!s.hasMoreAfter) newMsgBtn.hidden = true;
+        scheduleRead();
+      }
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') scheduleRead();
+    });
+    closeModal = window.bootstrap ? new window.bootstrap.Modal(C.$('closeModal')) : null;
+    closeBtn.addEventListener('click', function () { if (closeModal) closeModal.show(); });
+    C.$('closeConfirm').addEventListener('click', confirmClose);
+    var pm = C.$('photoModal');
+    photoModal = window.bootstrap ? new window.bootstrap.Modal(pm) : null;
+    pm.addEventListener('hidden.bs.modal', function () {
+      C.$('photoOriginal').removeAttribute('src'); // 닫으면 원본을 화면에서 내림
+      photo = null;
+    });
+    C.$('photoOriginal').addEventListener('error', function () {
+      if (!photo) return;
+      this.hidden = true;
+      C.$('photoError').hidden = false;
+    });
+    C.$('photoDownload').addEventListener('click', downloadPhoto);
+    updateInput();
+  }
+
+  init();
+})(window, document, window.Admin, window.Consult);

@@ -1,0 +1,130 @@
+# 05. 상담 건 생명주기 (F-05)
+
+> 관련 요구서: 3-3 상담 건, 3-4 영업시간 외 문의, 3-5 안내 문구, 7-2-10 첫 응답 시간
+> 선행: F-14 (`BusinessHoursService`, 안내 문구 렌더링)
+> 호출자: F-04 메시지 전송, 관리자 종료 API, 자동 종료 스케줄러
+
+---
+
+## 1. 상태 전이
+
+```
+            고객 메시지(열린 건 없음)                직원 메시지
+  (없음) ─────────────────────────▶ WAITING ─────────────────▶ IN_PROGRESS
+     │                                 │                          │
+     │ 직원 메시지(열린 건 없음)          │ 직원 종료                 │ 직원 종료 / 자동 종료(24h)
+     └────────────────────────────────┼──────────▶ IN_PROGRESS   ▼
+                                       └───────────────────────▶ CLOSED
+```
+
+| 이벤트 | 조건 | 결과 |
+|---|---|---|
+| 고객 메시지 | 열린 건 없음 | 새 건 `WAITING`, `CREATED_BY_TYPE=CUSTOMER`. 영업시간 외면 `AFTER_HOURS` 시스템 메시지 1회 |
+| 고객 메시지 | 열린 건 있음 | 상태 변화 없음, `LAST_CUST_MSG_AT` 갱신 |
+| 직원 메시지 | 열린 건 없음 | 새 건 **`IN_PROGRESS`**, `CREATED_BY_TYPE=MANAGER`. 영업시간 외 안내 없음, 첫 응답 통계 제외 |
+| 직원 메시지 | `WAITING` | `IN_PROGRESS` + 첫 응답 기록 |
+| 직원 메시지 | `IN_PROGRESS` | 상태 변화 없음, `LAST_MANAGER_MSG_AT` 갱신 |
+| 직원 "상담 종료" | `WAITING` 또는 `IN_PROGRESS` | `CLOSED`, `CLOSE_TYPE=MANAGER` |
+| 자동 종료 | `IN_PROGRESS` 이고 직원 마지막 답변 후 24시간 동안 고객 메시지 없음 | `CLOSED`, `CLOSE_TYPE=AUTO` |
+
+- `WAITING`은 자동 종료하지 않는다
+- 종료된 건은 다시 열지 않는다 (새 건 생성)
+
+---
+
+## 2. 처리 규칙 (`ConsultCaseService`)
+
+> 모든 메서드는 호출자의 트랜잭션 안에서, **고객 행 `FOR UPDATE` 잠금을 잡은 상태**에서 실행된다.
+
+### 2-1. `openByCustomer(customerId, now)`
+
+1. `INSERT TB_CONSULT_CASE (STATUS='WAITING', CREATED_BY_TYPE='CUSTOMER', CREATED_AT=now)`
+2. `BusinessHoursService.isBusinessTime(now) == false` 이면
+   - `AFTER_HOURS_YN='Y'`
+   - 시스템 메시지 INSERT: `SENDER_TYPE='SYSTEM'`, `SYSTEM_TYPE='AFTER_HOURS'`, `CONTENT = MessageTemplateService.render("MSG_AFTER_HOURS")` (치환 완료된 문자열을 저장)
+   - 시스템 메시지는 고객 메시지 **다음** `MSG_ID`가 되도록, 고객 메시지 INSERT 후에 INSERT
+3. 반환: 생성된 건 + (있으면) 시스템 메시지 → 커밋 후 발송 대상에 포함
+
+> 구현: `openByCustomer`는 건 생성과 `AFTER_HOURS_YN`만 처리하고, 안내 시스템 메시지는 `MessageService`가 고객 메시지 INSERT 직후 `insertSystemMessage(case, AFTER_HOURS)`로 넣는다 (MSG_ID 순서 보장).
+
+### 2-2. `openByManager(customerId, managerId, now)`
+
+- `INSERT (STATUS='IN_PROGRESS', CREATED_BY_TYPE='MANAGER', AFTER_HOURS_YN='N')`
+- 첫 응답 필드는 채우지 않음 (통계 제외)
+
+### 2-3. `onManagerMessage(case, managerId, now)`
+
+- `STATUS='WAITING'` 이면 `IN_PROGRESS`로 변경
+- `CREATED_BY_TYPE='CUSTOMER'` 이고 `FIRST_RESPONSE_AT IS NULL` 이면
+  - `FIRST_RESPONSE_AT=now`, `FIRST_RESPONSE_MANAGER_ID=managerId`
+  - `FIRST_RESPONSE_BIZ_MIN = BusinessHoursService.businessMinutesBetween(CREATED_AT, now)` — **이 시점에 계산해 고정**
+- `LAST_MANAGER_MSG_AT=now`
+
+### 2-4. `close(caseId, closeType, closedByManagerId, now)`
+
+1. 고객 행 잠금 후 건 상태 재확인. 이미 `CLOSED` → `CONFLICT`
+2. `STATUS='CLOSED'`, `CLOSED_AT=now`, `CLOSE_TYPE`, `CLOSED_BY_MANAGER_ID`(직원 종료 시)
+3. `CLOSE_ASSIGNEE_MANAGER_ID` = 현재 `TB_CUSTOMER.ASSIGNEE_MANAGER_ID` (스냅샷, NULL 가능)
+4. 시스템 메시지 INSERT: `SYSTEM_TYPE='CASE_CLOSED'`, `CONTENT = render("MSG_CASE_CLOSED")`, `CASE_ID`=종료되는 건
+5. 감사 로그 `CASE_CLOSE` (F-15): `ACTOR_TYPE` = `MANAGER` 또는 `SYSTEM`, `AFTER_VALUE={closeType}`
+6. 커밋 후 발송: 고객/대화방 `MESSAGE`(시스템), 대화방 `CASE_STATUS`, 관련 직원 `CASE_LIST_CHANGED`
+
+### 2-5. 자동 종료 스케줄러 `AutoCloseScheduler`
+
+- `@Scheduled(fixedDelay = 60_000)`
+- 대상 조회 (01 문서 5장 쿼리): `STATUS='IN_PROGRESS' AND LAST_MANAGER_MSG_AT <= now - 24h AND (LAST_CUST_MSG_AT IS NULL OR LAST_CUST_MSG_AT < LAST_MANAGER_MSG_AT)`
+- 건마다 **별도 트랜잭션**으로 `close(caseId, AUTO, null, now)` — 잠금 후 조건 재확인, 조건이 깨졌으면 건너뜀
+- 한 건 실패가 다른 건에 영향 주지 않도록 건별 예외 처리 + 로그
+- 24시간은 **실제 경과 시간** (영업시간 무관)
+- 설정 `chat.consult.auto-close-enabled`(기본 `true`). 테스트 실행 시 `build.gradle`에서 `false` → 테스트는 `closeAuto(caseId)`를 직접 호출
+- 서버 1대 전제라 분산 락 불필요 (이중화 시 재검토)
+
+### 2-6. 시스템 메시지 표시
+
+| 화면 | 표시 |
+|---|---|
+| 고객 | 가운데 회색 말풍선, 본문만 |
+| 관리자 | 가운데 회색, "시스템: " 접두 |
+| 발신자 이름 | `"시스템"` |
+
+---
+
+## 3. API
+
+| Method | Path | 권한 | 설명 |
+|---|---|---|---|
+| POST | `/admin/api/cases/{caseId}/close` | 해당 고객 접근 권한 | 직원 종료. 응답 `{ caseId, status:"CLOSED" }` |
+| GET | `/admin/api/cases/{caseId}` | 해당 고객 접근 권한 | 건 단건 조회 (상태, 시각, 첫 메시지 ID 등) |
+
+- 에러: `NOT_FOUND`, `FORBIDDEN`, `CONFLICT`(이미 종료)
+
+---
+
+## 4. 데이터
+
+- `TB_CONSULT_CASE` 전 컬럼, `TB_MESSAGE`(시스템 메시지), `TB_SETTING`(문구), `TB_AUDIT_LOG`
+
+---
+
+## 5. 로그
+
+- `CASE_OPEN caseId=88 customerId=15 by=CUSTOMER afterHours=Y`
+- `CASE_CLOSE caseId=88 type=AUTO`
+- 스케줄러: `AUTO_CLOSE_RUN targets=3 closed=3 skipped=0`
+
+---
+
+## 6. 수용 기준 (`Clock` 고정 테스트 포함)
+
+- [x] 열린 건이 없을 때 고객 메시지 → `WAITING` 건 생성
+- [x] 토요일 10:00 고객 첫 메시지 → `AFTER_HOURS` 시스템 메시지 1건, 같은 건에서 고객이 또 보내도 추가 안내 없음
+- [x] 평일 10:00 고객 첫 메시지 → 안내 없음
+- [x] 직원 첫 답변 → `IN_PROGRESS`, `FIRST_RESPONSE_BIZ_MIN` 기록 (금 20:00 생성 → 월 09:10 답변 = 10)
+- [x] 직원 선발신 → `IN_PROGRESS` 건 생성, 첫 응답 필드 NULL, 안내 없음
+- [x] 직원 종료 → `CLOSED`, 종료 안내 시스템 메시지, `CLOSE_ASSIGNEE_MANAGER_ID` 스냅샷, 감사 로그
+- [x] 이미 종료된 건 종료 요청 → 409
+- [x] 직원 마지막 답변 후 24시간 경과, 고객 무응답 → 자동 종료 (`AUTO`, 감사 로그 `ACTOR_TYPE=SYSTEM`)
+- [x] 직원 답변 후 고객이 답한 상태로 24시간 경과 → 자동 종료 **안 됨**
+- [x] `WAITING` 상태로 며칠이 지나도 자동 종료 안 됨
+- [x] 종료 후 고객 메시지 → 새 `WAITING` 건
+- [x] 안내 문구를 환경설정에서 바꾸면 이후 시스템 메시지부터 새 문구 적용 (과거 메시지는 그대로)

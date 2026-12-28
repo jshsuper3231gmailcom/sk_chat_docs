@@ -1,0 +1,474 @@
+# 19. 고객센터 전화걸기 + 콜백 예약 (F-19)
+
+> 관련 요구서: v1.10 반영 예정 (3-1 대화방, 6-6 감사 로그, 7-1 고객 화면, 7-2 관리자 화면, 9장 DB 원칙)
+> 선행: F-03(고객 세션), F-04(메시지·이벤트), F-05(상담 건·시스템 메시지), F-06(고객 화면), F-08(관리자 레이아웃), F-09(상담 메인: 목록·고객 패널), F-10(실시간 알림), F-12(담당자·권한 회수), F-14(환경설정·영업시간), F-15(감사 로그)
+> 작성일: 2026-12-22
+> 상태: **명세 확정(3차 검토: 기존 명세 충돌 정리 반영 2026-12-22), 미구현** (구현은 진행계획 Step 19a·19b — 사용자 요청 전 착수 금지)
+
+---
+
+## 1. 개요
+
+고객이 채팅 대신 전화 상담을 원할 때 쓰는 기능 두 가지다.
+1. **전화걸기**: 고객센터 대표번호로 바로 전화를 건다.
+2. **콜백 예약**: 직원에게서 전화를 받을 시각을 고객이 예약한다.
+
+예약은 예약 시각 10분 전부터 관리자 화면 좌측 메뉴 하단에 표시된다. 직원은 그것을 보고 고객에게 전화한 뒤 완료 또는 부재로 처리한다.
+
+| 항목 | 규칙 |
+|---|---|
+| 전화 번호 | 고객센터 **대표번호 1개**. MASTER가 환경설정에서 관리(`CALL_CENTER_PHONE`). 값이 있으면 버튼을 **항상 표시**, 비어 있으면 숨김 |
+| 전화 방식 | `tel:` 링크 → 폰 기본 다이얼러가 열림(자동 발신 아님. 다이얼러 화면이 확인 단계) |
+| 버튼 위치 | 고객 채팅 화면 상단 헤더의 **담당자 배지와 같은 줄 왼쪽 끝**. 별도 줄을 만들지 않음 |
+| 예약 버튼 | **항상 표시**(대표번호가 없어 전화 버튼이 숨겨져도 표시). 진행 중인 예약이 있으면 '내 예약' 보기 |
+| 예약 단위 | 영업일·영업시간(F-14) 안의 **10분 단위** 슬롯 |
+| 예약 기간 | 오늘부터 **7일 이내**, 현재 시각 **30분 뒤 이후** 슬롯만 |
+| 슬롯 정원 | **제한 없음**(같은 시각에 여러 고객이 예약 가능) |
+| 개수·변경 | 고객당 진행 중 예약 **1건**. 변경 불가, **취소만 가능**(예약 시각 전까지) |
+| 고객 번호 | 예약 시 고객이 **휴대폰 번호** 입력(01X로 시작, 10~11자리). DB용 SEED 키로 암호화 저장 |
+| 수집 안내 | 예약 창에 **안내 문구만 표시**(동의 체크박스 없음). 문구는 환경설정에서 MASTER가 수정(`CALLBACK_NOTICE`) |
+| 알림 대상 | **담당자 + 활성 MASTER 전원**(미배정 고객이면 MASTER만) = `NotifyService.recipients()`와 같은 범위 |
+| 알림 위치·내용 | 관리자 **좌측 메뉴 하단 영역**. **고객명 + 예약시간**만 표시 |
+| 알림 시작·종료 | 예약 시각 **10분 전부터** 표시. 직원이 **완료/부재**를 누를 때까지 유지(시각이 지나도 유지). 누가 처리하든 모든 직원 화면에서 사라짐 |
+| 자동 종료 | 예약 시각 **24시간 뒤**까지 처리하지 않으면 자동으로 **미처리(EXPIRED)** 종료 |
+| 번호 보관 | 예약이 끝나면(완료·부재·취소·미처리) 전화번호를 **즉시 삭제**(`PHONE_ENC = NULL`). 예약 행 자체는 이력으로 보관 |
+| 번호 확인 | 알림을 클릭하면 상세 창에서 확인. **조회할 때마다 감사 로그** |
+| 대화방 기록 | 예약·취소·완료·부재·미처리를 **시스템 메시지**로 대화방에 남김(고객·직원 모두 보임, **전화번호는 넣지 않음**). 새 상담 건은 **예약할 때만** 만든다(열린 건이 없을 때). 나머지는 열린 건, 없으면 가장 최근 건에 남긴다(4-8) |
+| 상담 건 정리 | 예약 때문에 생긴 상담 건에 고객·직원 대화가 없으면, 예약이 끝날 때 상담 건도 **함께 종료**(4-8) |
+| 통계 | 예약으로 생긴 상담 건은 **일반 문의와 같은 규칙**(상담 건수 포함, 영업시간 외 예약이면 영업시간 외 플래그·안내 메시지). 콜백 전용 통계 없음 |
+| 대기 목록·배지 | 예약으로 생긴 건도 대기 목록·대기 건수·메뉴 배지에 **그대로 포함**하고, 목록 항목에 **`📞 예약` 표시**를 붙여 일반 문의와 구분한다(3-6) |
+| 새 건 알림 | 예약으로 새 상담 건이 생기면 일반 문의와 같이 `NEW_CASE` 토스트를 띄운다. 열린 건이 이미 있으면 토스트 없음(4-3) |
+| 처리 메모 | 완료/부재 처리할 때 직원이 메모를 **선택 입력**(200자, 직원만 보임) |
+| 상담 화면 연동 | 상담 화면 고객 패널에 **진행 중 예약** 표시(3-5) |
+| 되돌리기 | **없음**. 처리 전 확인 창 1회로 실수 방지 |
+| 목록 화면 | 관리자 메뉴 **"콜백 예약"** 추가(예약·처리 이력 조회) |
+
+---
+
+## 2. 권한
+
+| 행위 | 고객 | MANAGER | MASTER |
+|---|---|---|---|
+| 전화걸기 버튼 사용 | O | - | - |
+| 예약 생성·조회·취소 | 본인 예약 | - | - |
+| 메뉴 하단 알림 보기 | - | **현재** 담당 고객 | 전체 |
+| 전화번호 조회, 완료/부재 처리 | - | 현재 담당 고객 | 전체 |
+| 콜백 예약 목록 | - | 현재 담당 고객 | 전체 |
+| 대표번호·안내 문구 설정 | - | - | O |
+
+- 직원의 접근 판단은 `customer/AccessPolicy` 하나로 한다(없음 404, 권한 없음 403).
+- 담당자가 바뀌면 이전 담당자는 그 고객의 예약을 보거나 처리할 수 없다(F-12 권한 회수와 동일).
+
+---
+
+## 3. 화면
+
+### 3-1. 고객 화면 (F-06 확장)
+
+**헤더 배치** (담당자 배지 줄 하나에 모두 배치):
+
+```
+┌──────────────────────────────────────────────┐
+│ [📞 고객센터] [🗓 예약]          [담당자] 홍길동 │
+└──────────────────────────────────────────────┘
+```
+
+- 왼쪽 끝에 전화·예약 버튼 묶음, 오른쪽에 기존 담당자 배지·이름(위치 변경 없음).
+- `[📞 고객센터]`: `<a href="tel:{숫자만}">`. 대표번호가 비어 있으면 렌더링하지 않는다(서버 렌더링).
+- `[🗓 예약]`: 항상 표시. 진행 중인 예약이 있으면 버튼 문구를 `내 예약`으로 바꾼다.
+- 터치 영역은 최소 40px, 색은 `chat.css` 변수만 사용(라이트 모드 전용).
+
+**예약 시트** (하단에서 올라오는 시트, `[🗓 예약]` 클릭 시):
+1. 날짜 탭: 오늘부터 7일 중 **예약 가능한 슬롯이 있는 날만** 활성화. 휴무일은 비활성.
+2. 시간 버튼: 선택한 날의 10분 단위 슬롯. 지금부터 30분 이내 슬롯은 표시하지 않는다.
+3. 휴대폰 번호 입력: `inputmode="tel"`, 하이픈은 있든 없든 허용.
+4. 안내 문구(`CALLBACK_NOTICE`, `textContent`로 표시).
+5. `[예약하기]` → 성공하면 시트를 닫고 토스트 "MM/DD(요일) HH:mm에 연락드리겠습니다". 대화방에 시스템 메시지가 생긴다.
+- 오류는 코드별 토스트로 알리고 시트는 그대로 둔다(8장).
+
+**내 예약** (진행 중인 예약이 있을 때 버튼 클릭 시):
+- 예약 시각, 안내 "예약 시각에 담당 직원이 전화드립니다", `[예약 취소]`(확인 1회).
+- 예약 시각이 지났으면 취소 버튼 대신 "곧 연락드리겠습니다"만 표시한다.
+- 전화번호는 다시 보여 주지 않는다(서버 응답에도 넣지 않음).
+
+### 3-2. 관리자 좌측 메뉴 하단 알림 (F-08·F-10 확장)
+
+레이아웃 공통(모든 관리자 페이지)으로 사이드바 `sidebar-wrapper` 하단에 고정 영역을 둔다.
+
+```
+┌ 사이드바 ───────────┐
+│ 상담                │
+│ 상담 검색           │
+│ 콜백 예약           │
+│ ...                 │
+│                     │
+│ ── 콜백 예약 (3) ── │
+│ 14:00  홍길동       │ ← 지난 건은 빨간색
+│ 14:10  김철수       │
+│ 14:10  이영희       │
+│ 외 2건              │
+└─────────────────────┘
+```
+
+- 대상: 내 범위(2장)에서 `RESERVED`이고 `RESERVED_AT <= 현재 + 10분`인 예약.
+- 정렬: 예약 시각 오름차순, 같으면 예약 ID 순. **최대 5개**까지 표시하고 넘치면 `외 N건`(누르면 콜백 예약 목록 화면, 상태=예약 필터).
+- 항목: `HH:mm`(오늘이 아니면 `MM/DD HH:mm`) + 고객명. **예약 시각이 지난 건은 빨간색**(토큰 `var(--danger)` 계열).
+- 해당 건이 없으면 영역 전체를 숨긴다.
+- **메뉴를 접었을 때**: 전화 아이콘 + 건수 배지만 표시. 누르면 메뉴를 펼친다. 현재 레이아웃은 접으면 사이드바가 화면 밖으로 완전히 사라지므로 `layout/default.html` `body`에 AdminLTE `sidebar-mini`를 추가한다(접으면 아이콘 줄이 남음, 다른 메뉴도 아이콘만 표시).
+- 갱신: 페이지 로드 시, STOMP `CALLBACK_CHANGED` 수신 시(1초 디바운스), 소켓 재연결 시 alerts API를 다시 불러온다. 예약 10분 전과 예약 시각이 되면 서버가 `CALLBACK_CHANGED`를 보낸다(4-9). **주기 폴링 금지** — REST 호출이 직원 세션을 계속 갱신해 9시간 무활동 만료(요구서 6-5)가 동작하지 않게 된다. 10분 전 판정은 **서버 시각 기준**이다(PC 시계와 무관).
+- 소리·데스크톱 알림은 없다(F-10 정책과 동일).
+- 고객명은 `textContent`로만 넣는다.
+
+**상세 모달** (알림 항목 클릭 시):
+
+| 표시 | 내용 |
+|---|---|
+| 고객명 / 담당자 | 담당자가 없으면 "미배정" |
+| 예약 시각 | `YYYY-MM-DD(요일) HH:mm` |
+| 전화번호 | 모달이 열릴 때 phone API로 조회(감사 로그). 하이픈 형식으로 표시 |
+| 처리 메모 | 선택 입력 `textarea`(0~200자, 코드포인트). 도움말 "직원만 볼 수 있습니다" |
+| 버튼 | `[완료]` `[부재]` `[채팅 열기]` `[닫기]` |
+
+- `[완료]`/`[부재]` → 확인 창 1회("완료 처리하면 되돌릴 수 없고 전화번호가 삭제됩니다") → close API(메모 포함) → 성공하면 모달을 닫고 `Admin.toast`. 모든 직원의 알림이 `CALLBACK_CHANGED`로 사라진다.
+- 다른 직원이 먼저 처리했으면 409 `CALLBACK_CLOSED` → 토스트 "이미 처리된 예약입니다" + 알림 목록 재조회.
+- `[채팅 열기]`: 상담 화면이면 `Consult.select(customerId)`, 다른 화면이면 `/admin/consult?customerId={id}`로 이동.
+- 모달을 닫으면 화면의 번호 값을 지운다.
+
+### 3-3. 콜백 예약 목록 (신규 메뉴, 전체 직원)
+
+- 메뉴 위치: "상담 검색" 아래 `콜백 예약`(`bi-telephone`), URL `/admin/callbacks`.
+- 필터: 예약일 기간(기본 오늘~7일 뒤), 상태(전체/예약/완료/부재/취소/미처리), 고객명(LIKE, `SqlLike.escapeOrNull`).
+- 표: 예약 시각, 고객명, 담당자, 상태 배지, 처리자, 처리 시각, 처리 메모(한 줄 말줄임, 전체는 `title`), 예약 등록 시각. 20건 페이징(`PageResult`).
+- 전화번호는 목록에 표시하지 않는다. 상태가 `RESERVED`인 행을 클릭하면 3-2와 같은 상세 모달을 쓴다(번호 조회 + 처리). 끝난 행은 번호 없이 정보(메모 포함)만 표시.
+- MANAGER는 **현재 담당 고객**의 예약만 보인다(`CaseScope` 패턴).
+
+### 3-4. 환경설정 (F-14 확장, MASTER)
+
+"안내 문구" 탭 아래에 카드 2개를 추가한다.
+
+| 항목 | 규칙 |
+|---|---|
+| 고객센터 전화번호 | 빈 값 허용(= 고객 화면 전화 버튼 숨김). 숫자·하이픈만, 숫자 8~12자리, 하이픈 연속·앞뒤 금지. 도움말 "비우면 고객 화면에 전화 버튼이 표시되지 않습니다" |
+| 콜백 예약 안내 문구 | 1~500자(코드포인트), 줄바꿈 허용. 기본값은 data.sql(5장) |
+
+- 저장 버튼 하나로 두 항목을 함께 저장하고, 바뀐 항목만 감사 로그에 남긴다.
+- 화면 검증 규칙은 서버와 같게 유지한다.
+
+### 3-5. 상담 화면 고객 패널 (F-09 확장)
+
+- 오른쪽 고객 정보 패널에 진행 중 예약이 있으면 한 줄 표시: `📞 전화 예약 12/23(수) 14:00 [상세]`(지난 예약은 빨간색). 없으면 줄을 숨긴다.
+- `[상세]`는 3-2 상세 모달과 같다(번호 조회는 모달을 열 때만, 감사 로그).
+- 데이터는 기존 패널 API(`CustomerPanelService`) 응답에 `callback: {callbackId, reservedAt} | null`을 추가해 받는다(번호 없음).
+- 갱신: 선택한 고객의 `CALLBACK_CHANGED`를 받으면 패널을 다시 불러온다.
+
+### 3-6. 상담 목록 미리보기·예약 표시 (F-09 보완)
+
+- 예약으로만 생긴 상담 건은 고객·직원 메시지가 없어 기존 미리보기(마지막 비시스템 메시지)가 비게 된다.
+- 비시스템 메시지가 없으면 가장 최근 시스템 메시지 본문을 미리보기로 쓴다(`CaseListMapper.xml` `itemSelect`의 LATERAL 수정). 현재는 모든 건이 고객·직원 메시지로 시작하므로 기존 동작은 바뀌지 않는다.
+- **예약 표시**: 예약으로만 생긴 건은 목록 항목에 `📞 예약` 배지를 붙인다. 정렬·건수·메뉴 배지 계산은 바꾸지 않는다.
+  - 조건: 그 건을 만든 예약이 `RESERVED`(`TB_CALLBACK.CASE_ID` = 건, `CASE_CREATED_YN='Y'`)이고, 건에 고객·직원 메시지가 없음.
+  - 고객이 채팅을 보내면 답변이 필요한 일반 문의이므로 표시를 뗀다(예약 정보는 고객 패널 3-5에서 계속 보임). 갱신은 기존 `CASE_LIST_CHANGED`로 충분하다.
+  - 목록 응답(`/admin/api/cases`, `/list-item`) 항목에 `callbackOnly: true|false`를 추가한다. 색은 토큰 변수만 사용.
+
+---
+
+## 4. 처리 규칙
+
+### 4-1. 슬롯 규칙 (`CallbackSlotPolicy`, 순수 클래스)
+
+- 기준 시각은 `Clock` 빈(Asia/Seoul).
+- 슬롯 = `HH:m0`(분이 10의 배수). 슬롯 시작 시각 `t`가 다음을 모두 만족해야 한다.
+  1. `t >= now + 30분`
+  2. `t`의 날짜가 오늘 ~ 오늘+6일(7일)
+  3. 그날이 영업일이고 `영업 시작 <= t < 영업 종료`(F-14 `BusinessCalendar`, 공휴일 반영)
+- 영업 종료 시각 자체는 슬롯이 아니다(예: 18:00 종료면 마지막 슬롯은 17:50).
+- 서버는 예약 요청 때 같은 규칙으로 **다시 검증**한다(화면에서 받은 슬롯 목록을 믿지 않는다).
+- 예약한 뒤 영업시간·공휴일 설정이 바뀌어도 기존 예약은 유지한다.
+
+### 4-2. 상태 전이
+
+```
+            ┌─ 고객 취소 (예약 시각 전) ──────→ CANCELED
+RESERVED ───┼─ 직원 [완료] ───────────────────→ DONE
+            ├─ 직원 [부재] ───────────────────→ NO_ANSWER
+            └─ RESERVED_AT + 24h 경과(스케줄러) → EXPIRED
+```
+
+- 종료 상태(`DONE`/`NO_ANSWER`/`CANCELED`/`EXPIRED`)에서 다른 상태로는 바뀌지 않는다(되돌리기 없음).
+- 종료와 동시에 `PHONE_ENC = NULL`, `CLOSED_AT = now`, `CLOSED_BY` = 처리 직원(고객 취소·자동 종료는 NULL). 직원 처리면 `CLOSE_MEMO`(선택)도 저장.
+- 직원은 예약 시각 전에도 완료/부재로 처리할 수 있다(일찍 통화한 경우).
+
+### 4-3. 예약 (`POST /chat/api/callback`)
+
+1. 고객 ID는 세션 값만 쓴다(`me.customerId()`).
+2. 입력 검증: 슬롯(4-1), 휴대폰은 하이픈을 지운 뒤 `^01[016789][0-9]{7,8}$`.
+3. `CustomerMapper.lockRoom`(고객 행 `FOR UPDATE`)으로 잠근다. 메시지 저장과 같은 잠금 순서다.
+4. 진행 중인 예약이 있으면 `CALLBACK_EXISTS`(부분 유니크 인덱스가 DB에서 한 번 더 보장).
+5. 열린 상담 건을 조회하고, 없으면 `ConsultCaseService.openByCustomer`로 생성한다(일반 문의와 같은 규칙: `WAITING`, 영업시간 외면 `AFTER_HOURS_YN='Y'`). 이때 `CASE_CREATED_YN='Y'`.
+6. 번호는 DB용 SEED 키로 암호화(`SeedCbcCipher`, `AccountCrypto`와 같은 방식)해 `TB_CALLBACK`에 INSERT한다(`CASE_ID` = 5의 건).
+7. 시스템 메시지 `CALLBACK_RESERVED`를 INSERT한다(4-6). 5에서 새 건을 만들었고 영업시간 외면, 그 다음에 기존 `AFTER_HOURS` 안내 메시지를 INSERT한다(`MessageService.sendByCustomer`와 같은 순서). 새 건이면 `FIRST_MSG_ID` = `CALLBACK_RESERVED` 메시지 ID(구분선 기준).
+8. 커밋 후 `CallbackChangedEvent` → `RealtimeDispatcher`가 발송한다.
+   - 고객 전체 세션·대화방(`/topic/room.{customerId}`): 7의 시스템 메시지를 `MESSAGE`로(저장 순서대로)
+   - 새 건이면 대화방에 `CASE_STATUS`(`WAITING`), 직원들(`NotifyService.recipients()`)에게 `NOTIFY(NEW_CASE)` — 문구는 기존 "OOO 님 새 문의" 그대로
+   - 직원들에게 `CALLBACK_CHANGED` + `CASE_LIST_CHANGED`
+
+### 4-4. 취소·처리·자동 종료
+
+- **고객 취소** (`DELETE /chat/api/callback`): 잠금 → 본인 `RESERVED` 예약이 있고 `now < RESERVED_AT`일 때만 `CANCELED`. `RESERVED` 예약이 없으면(이미 끝난 경우 포함) 404 `NOT_FOUND`, 시각이 지났으면 409 `CALLBACK_CLOSED`("예약 시각이 지나 취소할 수 없습니다"). 시스템 메시지 `CALLBACK_CANCELED`.
+- **직원 처리** (`POST /admin/api/callbacks/{id}/close`): `AccessPolicy.require` → 고객 잠금 → `AccessPolicy.canAccess(actor, room)`로 권한 재확인(그사이 담당이 바뀌었으면 403) → 예약을 다시 조회해 `RESERVED`가 아니면 409 `CALLBACK_CLOSED` → 메모 검증(0~200자) → `DONE`/`NO_ANSWER` + 시스템 메시지 + 감사 로그.
+- **자동 종료** (`CallbackExpireScheduler`, 1분 주기): `STATUS='RESERVED' AND RESERVED_AT + 24h < now`인 행을 건별로 잠금·재확인한 뒤 `EXPIRED` + 시스템 메시지. `AutoCloseScheduler`와 같은 패턴이고 테스트 JVM에서는 끈다(`build.gradle` systemProperty).
+- 취소·처리·자동 종료 모두 시스템 메시지를 남길 상담 건과 상담 건 종료 여부는 4-8을 따른다(새 건을 만들지 않음).
+
+### 4-5. 전화번호 보호
+
+- 저장: 암호문만(`PHONE_ENC`). 해시 컬럼은 두지 않는다(번호로 검색하는 기능 없음).
+- 조회: `GET /admin/api/callbacks/{id}/phone`만 복호화하고 감사 로그 `CALLBACK_PHONE_VIEW`를 남긴다. 종료된 예약은 409 `CALLBACK_CLOSED`.
+- 응답 `Cache-Control: no-store`.
+- 번호는 고객 API 응답·목록·알림·시스템 메시지·STOMP 이벤트·애플리케이션 로그 **어디에도 넣지 않는다**.
+- 응답·이벤트 record의 `toString`은 ID만 나오게 재정의한다(이름·번호 금지).
+
+### 4-6. 시스템 메시지 (F-05 확장)
+
+`SENDER_TYPE='SYSTEM'`, `SYSTEM_TYPE`(VARCHAR(20), 기존 컬럼)에 새 값을 추가한다. 본문은 고정 문구이고 설정 대상이 아니다.
+
+| SYSTEM_TYPE | 본문 예 |
+|---|---|
+| `CALLBACK_RESERVED` | 전화 상담이 예약되었습니다: 12/23(수) 14:00 |
+| `CALLBACK_CANCELED` | 전화 상담 예약이 취소되었습니다: 12/23(수) 14:00 |
+| `CALLBACK_DONE` | 예약하신 전화 상담이 완료되었습니다 |
+| `CALLBACK_NO_ANSWER` | 예약 시간에 연락드렸으나 통화가 되지 않았습니다. 필요하시면 다시 예약해 주세요 |
+| `CALLBACK_EXPIRED` | 전화 상담 예약(12/23(수) 14:00)이 처리되지 않아 종료되었습니다. 불편을 드려 죄송합니다 |
+
+- 시스템 메시지는 상담 건의 고객·직원 메시지 시각 판정(자동 종료 조건 등)에 영향을 주지 않는다(기존 SYSTEM 규칙과 동일).
+- 고객 `chat-app.js renderMessage`·관리자 `chat-panel.js renderMessage`가 SYSTEM을 공통으로 처리하는지 구현 때 확인한다.
+- 현재 `ConsultCaseService.insertSystemMessage`는 `AFTER_HOURS`가 아니면 `CASE_CLOSED` 문구를 쓴다 → 콜백 종류는 본문을 인자로 받는 오버로드를 추가한다(설정 문구 아님, 치환 완료 문구 저장).
+
+### 4-7. 실시간
+
+| 이벤트 | 대상 | data | 시점 |
+|---|---|---|---|
+| `CALLBACK_CHANGED` | `NotifyService.recipients(customerId)` | `{customerId, callbackId}` | 예약·취소·처리·자동 종료 커밋 후 |
+| `CALLBACK_CHANGED` | `NotifyService.recipients(customerId)` | 위와 같음 | 예약 10분 전, 예약 시각 도달 시(4-9) |
+| `CALLBACK_CHANGED` | 이전·새 담당자 + MASTER | 위와 같음 | 담당자 변경 시(`RealtimeDispatcher.onAssigneeChanged`) — 진행 중 예약이 있을 때 |
+
+- 발송은 `RealtimeDispatcher`에서만(커밋 후 이벤트는 `@TransactionalEventListener`, 4-9 시각 도달 이벤트는 트랜잭션이 없으므로 `@EventListener`), `StompSender.toManager` 사용.
+- 화면은 이벤트를 받으면 alerts API를 다시 불러오는 방식이다(이벤트에 이름·시각을 싣지 않음).
+- 고객 화면의 '내 예약' 상태는 시스템 메시지 수신(`MESSAGE`) 시 `GET /chat/api/callback`을 다시 불러 갱신한다.
+- 4-8에서 상담 건을 함께 종료하면 기존 `CaseClosedEvent` 경로(`CASE_STATUS`·`CASE_LIST_CHANGED`)도 그대로 발송된다.
+
+### 4-8. 상담 건 연동
+
+**시스템 메시지를 남길 건**
+
+| 시점 | 대상 건 |
+|---|---|
+| 예약 | 열린 건. 없으면 새 건 생성(4-3의 5) |
+| 고객 취소·직원 처리·자동 종료 | 열린 건이 있으면 그 건, 없으면 고객의 **가장 최근 건**(`MAX(CASE_ID)`, 종료된 건이어도 됨). 새 건은 만들지 않는다 |
+
+- 종료된 건에 붙은 시스템 메시지는 `CASE_CLOSED` 메시지 뒤에 보인다. 고객 `chat-app.js`·관리자 `chat-panel.js`가 종료 구분선 뒤 메시지를 정상 표시하는지 구현 때 확인한다.
+- 시스템 메시지는 기존처럼 `LAST_CUST_MSG_AT`/`LAST_MANAGER_MSG_AT`을 바꾸지 않는다 → 자동 종료(24시간) 판정에 영향 없음.
+
+**빈 상담 건 함께 종료**
+
+예약이 끝날 때(취소·완료·부재·미처리) 아래를 모두 만족하면 상담 건도 같은 트랜잭션에서 종료한다.
+1. 예약의 `CASE_CREATED_YN='Y'`(이 예약 때문에 생긴 건)
+2. 그 건(`TB_CALLBACK.CASE_ID`)이 아직 열려 있음
+3. 그 건에 고객·직원 메시지가 하나도 없음(`SENDER_TYPE <> 'SYSTEM'`인 메시지 0건)
+
+- 종료 방식: 기존 `ConsultCaseService` 종료 흐름을 재사용(`CASE_CLOSED` 안내 메시지, `CASE_CLOSE` 감사 로그, `CaseClosedEvent`). 직원 처리면 `CLOSE_TYPE='MANAGER'` + 처리 직원, 고객 취소·자동 종료면 `CLOSE_TYPE='AUTO'`.
+- **"대기 건은 자동 종료하지 않음"(요구서 3-3, F-05 1장)의 유일한 예외**다. 고객·직원 대화가 없는 예약 전용 건에만 적용하고, `AutoCloseScheduler`의 24시간 규칙은 바꾸지 않는다. 화면에는 "자동 종료"로 표시되고 F-16 자동 종료 건수에 포함된다(새 `CLOSE_TYPE`은 추가하지 않음).
+- 메시지 순서: `CALLBACK_*` 시스템 메시지 → `CASE_CLOSED` 안내.
+- 조건 3이 깨졌으면(그사이 채팅이 오감) 상담 건은 그대로 두고 기존 규칙(직원 종료·24시간 자동 종료)을 따른다.
+- 잠금은 이미 잡은 고객 행 잠금 하나로 충분하다(같은 트랜잭션). `ConsultCaseService`에 `Propagation.MANDATORY` 메서드로 추가한다.
+
+### 4-9. 시각 도달 신호 (`CallbackAlertScheduler`)
+
+- 매분 0초(`cron = "0 * * * * *"`, Asia/Seoul)에 `RESERVED` 예약 중 지난 실행 이후 아래 시각이 된 것을 찾아 건별로 `CallbackDueEvent`를 발행한다 → `RealtimeDispatcher`가 `CALLBACK_CHANGED` 발송.
+  1. `RESERVED_AT - 10분` 도달: 알림 영역에 새로 표시
+  2. `RESERVED_AT` 도달: 빨간색(지난 건)으로 변경
+- 조회 구간은 `(지난 실행 시각, 현재]`이며 지난 실행 시각은 메모리에만 둔다(DB 컬럼 추가 없음). 서버가 재시작되면 화면 소켓이 재연결되면서 alerts API를 다시 불러오므로 누락이 없다.
+- DB 상태를 바꾸지 않는다. 한 건의 발송 실패가 다른 건에 영향을 주지 않게 건별로 예외 처리한다.
+- `AutoCloseScheduler`와 같은 방식으로 테스트 JVM에서는 끄고, 테스트는 메서드를 직접 호출한다.
+
+---
+
+## 5. 설정 (`TB_SETTING`)
+
+| SETTING_KEY | 내용 | 기본값 |
+|---|---|---|
+| `CALL_CENTER_PHONE` | 고객센터 대표번호(표시 형식 그대로 저장) | 행 없음 = 빈 값(버튼 숨김) |
+| `CALLBACK_NOTICE` | 예약 창 안내 문구 | `입력하신 휴대폰 번호는 전화 상담 연결에만 사용되며, 상담 처리 후 즉시 삭제됩니다.` (data.sql, 준법 확인 전 잠정) |
+
+- `SettingMapper.updateSetting`이 upsert라 테이블 구조는 바뀌지 않는다.
+- 캐시 없이 DB를 조회한다(F-14 규칙).
+
+---
+
+## 6. API
+
+### 6-1. 고객 (고객 체인, `hasRole("CUSTOMER")`)
+
+| 메서드 | URL | 요청 | 응답 |
+|---|---|---|---|
+| GET | `/chat/api/callback` | - | `{reservation: {callbackId, reservedAt} \| null, slots: [{date, times:["09:40",...]}], notice}` |
+| POST | `/chat/api/callback` | `{reservedAt: "2026-12-23T14:00:00+09:00", phone}` | `{callbackId, reservedAt}` |
+| DELETE | `/chat/api/callback` | - | 204 |
+
+- POST·DELETE는 `room.html` meta `_csrf` 헤더가 필요하다(고객 체인 CSRF 예외에 넣지 않는다).
+- 대표번호는 API가 아니라 `/chat/room` 서버 렌더링(`CustomerEntryController.room()` 모델 `callTel`)으로 전달한다.
+
+### 6-2. 관리자 (전체 직원, 범위는 서비스에서 `AccessPolicy`/`CaseScope`)
+
+| 메서드 | URL | 요청 | 응답 |
+|---|---|---|---|
+| GET | `/admin/api/callbacks/alerts` | - | `[{callbackId, customerId, customerName, assigneeName, reservedAt, overdue}]` (시각순 전체, 화면이 5개로 자름) |
+| GET | `/admin/api/callbacks` | `from, to, status, q, page, size` | `PageResult` 목록(번호 없음) |
+| GET | `/admin/api/callbacks/{id}/phone` | - | `{phone}` (감사 로그, `no-store`) |
+| POST | `/admin/api/callbacks/{id}/close` | `{result: "DONE" \| "NO_ANSWER", memo?}` | `{callbackId, status, caseClosed}` |
+| GET | `/admin/callbacks` | - | 목록 화면 |
+| (기존) GET | `/admin/api/customers/{customerId}` (패널) | - | 응답에 `callback: {callbackId, reservedAt} \| null` 추가(3-5) |
+
+- 목록 응답 항목에는 `closeMemo`가 들어간다(번호는 없음).
+
+### 6-3. 설정 (MASTER, 기존 `/admin/api/settings/**` MASTER_ONLY)
+
+| 메서드 | URL | 요청/응답 |
+|---|---|---|
+| GET | `/admin/api/settings/contact` | `{callCenterPhone, callbackNotice}` |
+| PUT | `/admin/api/settings/contact` | 같은 형식 → 저장 후 현재 값 |
+
+---
+
+## 7. 데이터 (초안 — 구현 시 `01_DB_스키마.md` → `schema.sql`, 운영 `scripts/db/` 반영)
+
+```sql
+CREATE SEQUENCE IF NOT EXISTS SEQ_CALLBACK START 1;
+CREATE TABLE IF NOT EXISTS TB_CALLBACK (
+    CALLBACK_ID   BIGINT       NOT NULL DEFAULT nextval('SEQ_CALLBACK'),
+    CUSTOMER_ID   BIGINT       NOT NULL,
+    CASE_ID       BIGINT       NOT NULL,       -- 예약 시점 상담 건 (CALLBACK_RESERVED 메시지가 들어간 건)
+    CASE_CREATED_YN CHAR(1)    NOT NULL DEFAULT 'N', -- 이 예약 때문에 새로 만든 건이면 Y (4-8 빈 건 종료 판단)
+    RESERVED_AT   TIMESTAMPTZ  NOT NULL,
+    PHONE_ENC     VARCHAR(200),                -- DB용 SEED 암호문. 종료되면 NULL
+    STATUS        VARCHAR(20)  NOT NULL,       -- RESERVED | DONE | NO_ANSWER | CANCELED | EXPIRED
+    CREATED_AT    TIMESTAMPTZ  NOT NULL,
+    CLOSED_AT     TIMESTAMPTZ,
+    CLOSED_BY     BIGINT,                      -- 처리 직원. 고객 취소·자동 종료는 NULL
+    CLOSE_MEMO    VARCHAR(200),                -- 직원 처리 메모 (선택, 직원만 보임)
+    CONSTRAINT PK_CALLBACK PRIMARY KEY (CALLBACK_ID),
+    CONSTRAINT FK_CALLBACK_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES TB_CUSTOMER (CUSTOMER_ID),
+    CONSTRAINT FK_CALLBACK_CASE FOREIGN KEY (CASE_ID) REFERENCES TB_CONSULT_CASE (CASE_ID),
+    CONSTRAINT CK_CALLBACK_CASE_CREATED CHECK (CASE_CREATED_YN IN ('Y','N')),
+    CONSTRAINT FK_CALLBACK_MANAGER FOREIGN KEY (CLOSED_BY) REFERENCES TB_MANAGER (MANAGER_ID),
+    CONSTRAINT CK_CALLBACK_STATUS CHECK (STATUS IN ('RESERVED','DONE','NO_ANSWER','CANCELED','EXPIRED')),
+    CONSTRAINT CK_CALLBACK_PHONE CHECK (STATUS = 'RESERVED' OR PHONE_ENC IS NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS UQ_CALLBACK_ACTIVE ON TB_CALLBACK (CUSTOMER_ID) WHERE STATUS = 'RESERVED';
+CREATE INDEX IF NOT EXISTS IDX_CALLBACK_STATUS_AT ON TB_CALLBACK (STATUS, RESERVED_AT);
+CREATE INDEX IF NOT EXISTS IDX_CALLBACK_RESERVED_AT ON TB_CALLBACK (RESERVED_AT);
+CREATE INDEX IF NOT EXISTS IDX_CALLBACK_CASE ON TB_CALLBACK (CASE_ID);  -- 목록 예약 표시(3-6)
+```
+
+- `CK_CALLBACK_PHONE`: 종료된 예약에 번호가 남지 않게 DB에서 보장한다.
+- 보관: 예약 행은 메시지와 같이 5년(번호는 이미 삭제된 상태).
+- `TB_MESSAGE.SYSTEM_TYPE` 주석에 4-6의 값을 추가한다(CHECK 제약 없음).
+
+---
+
+## 8. 예외 처리
+
+| 상황 | HTTP / 코드 | 고객·직원 문구 |
+|---|---|---|
+| 슬롯이 규칙(4-1)에 맞지 않음 | 400 `CALLBACK_SLOT_INVALID` | 선택할 수 없는 시간입니다. 다시 선택해 주세요 |
+| 휴대폰 번호 형식 오류 | 400 `CALLBACK_PHONE_INVALID` | 휴대폰 번호를 정확히 입력해 주세요 |
+| 진행 중 예약이 이미 있음 | 409 `CALLBACK_EXISTS` | 이미 예약된 전화 상담이 있습니다 |
+| 이미 종료된 예약을 직원이 처리·번호 조회 | 409 `CALLBACK_CLOSED` | 이미 처리된 예약입니다 |
+| 예약 시각이 지난 뒤 고객이 취소 | 409 `CALLBACK_CLOSED` | 예약 시각이 지나 취소할 수 없습니다 |
+| 고객 취소 시 진행 중 예약 없음 | 404 `NOT_FOUND` | 기존 문구 |
+| 예약 없음 / 권한 범위 밖 | 404 / 403 (`AccessPolicy`) | 기존 문구 |
+| 대표번호·안내 문구 형식 오류 | 400 `VALIDATION_ERROR` | 항목별 문구(입력값을 되돌려주지 않음) |
+| 처리 메모 200자 초과, `result` 값 오류 | 400 `VALIDATION_ERROR` | 메모는 200자까지 입력할 수 있습니다 |
+
+- 문구에 입력값(번호·시각)을 넣지 않는다.
+- 고객 화면은 오류 코드별 토스트, 그 외는 공통 오류 문구.
+
+---
+
+## 9. 감사 로그 / 애플리케이션 로그
+
+### 9-1. 감사 로그 (F-15 추가)
+
+| 이벤트 | 대상 | before / after |
+|---|---|---|
+| `CONTACT_SETTING_UPDATE` (설정) | `SETTING` / `CONTACT` | 바뀐 키만: `callCenterPhone`, `callbackNotice`(문구는 그대로 기록 — 고객 데이터 아님) |
+| `CALLBACK_PHONE_VIEW` (상담) | `CUSTOMER` / MTS_ID | after `{callbackId}` |
+| `CALLBACK_CLOSE` (상담) | `CUSTOMER` / MTS_ID | before `{status: RESERVED}` / after `{status: DONE\|NO_ANSWER, callbackId, memoLength}` (메모 본문은 넣지 않음 — 고객 메모와 같은 규칙) |
+| `CASE_CLOSE` (기존) | `CASE` / caseId | 4-8로 상담 건을 함께 종료할 때 기존 흐름이 남긴다(직원 처리면 직원, 그 외 SYSTEM) |
+
+- 고객 예약·취소와 자동 종료 자체는 감사 로그 대상이 아니다(직원 행위 아님). 대화방 시스템 메시지와 `TB_CALLBACK`으로 추적한다.
+- `AuditSummaryFormatter.KEY_LABELS`에 `callCenterPhone`(고객센터 전화번호), `callbackNotice`(콜백 예약 안내 문구), `callbackId`(콜백 예약 번호), `memoLength`(메모 길이)를 추가하고(기존 키가 있으면 재사용), `KEY_VALUE_LABELS`에 `status` 값 라벨(예약/완료/부재)을 추가한다.
+- before/after에 **고객 전화번호**를 넣지 않는다. `AuditLogService` 금지 키의 **완전 일치 목록**(`FORBIDDEN_EXACT`)에 `phone`, `phoneenc`를 추가한다. 포함 검사 목록에 넣으면 `callCenterPhone`(고객센터 대표번호) 기록까지 막힌다.
+
+### 9-2. 애플리케이션 로그
+
+- `CALLBACK_RESERVED customerId= callbackId=`, `CALLBACK_CANCELED ...`, `CALLBACK_CLOSED callbackId= status= by=`, `CALLBACK_EXPIRED count=`
+- 거부는 `CALLBACK_REJECT customerId= reason=SLOT|PHONE|EXISTS|CLOSED` 사유 코드만 남긴다.
+- **전화번호(평문·암호문)·고객 이름·처리 메모 기록 금지**(F-00 7-4). 위 형식의 ID·상태·사유 코드만 남긴다.
+
+---
+
+## 10. 수용 기준
+
+**전화걸기**
+- [ ] 대표번호가 설정돼 있으면 고객 헤더 담당자 배지 줄 **왼쪽 끝**에 `[📞 고객센터]`가 보이고 `href="tel:{숫자만}"`이다
+- [ ] 대표번호를 비우면 전화 버튼이 렌더링되지 않는다(예약 버튼은 그대로 보인다)
+- [ ] 대표번호·안내 문구는 MASTER만 저장할 수 있고, 형식 오류는 400, 바뀐 항목만 감사 로그에 남는다
+
+**예약(고객)**
+- [ ] 예약 버튼은 항상 보이고, 진행 중인 예약이 있으면 '내 예약'으로 바뀐다
+- [ ] 슬롯은 영업일·영업시간 안의 10분 단위, 30분 뒤~7일 이내만 제공되고, 서버도 같은 규칙으로 거부한다(경계: 29분/30분, 종료 시각, 공휴일, 8일째)
+- [ ] 휴대폰 번호(01X, 10~11자리)만 허용한다
+- [ ] 고객당 진행 중 예약은 1건이며, 동시에 두 번 요청해도 1건만 생성된다
+- [ ] 예약 시각 전에는 취소할 수 있고, 지나면 취소할 수 없다
+- [ ] 같은 슬롯에 여러 고객이 예약할 수 있다
+- [ ] 예약 시 대화방에 시스템 메시지가 생기고(번호 미포함), 열린 상담 건이 없으면 새 대기 건이 생긴다. 영업시간 외 예약이면 영업시간 외 안내 메시지가 뒤따른다
+- [ ] 취소·처리·미처리 시 새 상담 건은 생기지 않고, 열린 건(없으면 가장 최근 건)에 시스템 메시지가 남는다
+- [ ] 예약으로 생긴 건에 고객·직원 대화가 없으면, 예약이 끝날 때 상담 건도 종료된다(`CASE_CLOSED` 안내 포함). 대화가 있었으면 상담 건은 그대로다
+- [ ] 예약으로만 생긴 대기 건의 목록 미리보기에 시스템 메시지 본문이 보이고 `📞 예약` 표시가 붙는다. 고객이 채팅을 보내면 표시가 사라지고, 일반 문의에는 붙지 않는다
+- [ ] 예약으로 새 상담 건이 생기면 담당자와 활성 MASTER에게 `NEW_CASE` 토스트가 가고, 열린 건이 있으면 토스트가 없다
+- [ ] 예약 창에 환경설정의 안내 문구가 표시된다
+
+**알림·처리(직원)**
+- [ ] 예약 시각 10분 전부터(서버 시각 기준) 담당자와 활성 MASTER 전원의 좌측 메뉴 하단에 고객명·예약시간이 표시된다. 미배정 고객은 MASTER만
+- [ ] 시각순 최대 5개 + '외 N건', 지난 건은 빨간색, 메뉴를 접으면 아이콘+건수 배지
+- [ ] 페이지를 열어 둔 채로 있어도 예약 10분 전에 알림이 나타나고 예약 시각에 빨간색이 된다(`CALLBACK_CHANGED`). 화면은 주기적으로 REST를 호출하지 않는다(직원 세션 9시간 만료 유지)
+- [ ] 완료/부재 처리 직전에 담당자가 바뀌면 이전 MANAGER의 처리는 403이다
+- [ ] 한 직원이 완료/부재를 누르면 모든 직원 화면에서 사라진다(`CALLBACK_CHANGED`). 늦게 누른 직원은 "이미 처리된 예약입니다"
+- [ ] 완료/부재 전에 확인 창이 1회 뜨고, 처리 후 되돌릴 수 없다
+- [ ] 처리 메모(선택, 200자)가 저장되어 목록에 보이고, 감사 로그에는 길이만 남는다
+- [ ] 상담 화면 고객 패널에 진행 중 예약이 표시되고 `[상세]`로 같은 상세 창이 열린다
+- [ ] 상세 창에서 번호를 조회할 때마다 `CALLBACK_PHONE_VIEW` 감사 로그가 남는다
+- [ ] 예약 시각 24시간 뒤까지 처리하지 않으면 `EXPIRED`로 종료되고 시스템 메시지가 남는다
+- [ ] 종료(완료·부재·취소·미처리) 즉시 `PHONE_ENC`가 NULL이 된다
+- [ ] 담당자가 바뀌면 이전 MANAGER의 알림에서 사라지고 조회·처리는 403/404가 된다
+- [ ] 콜백 예약 목록은 기간·상태·고객명으로 조회되고, MANAGER는 현재 담당 고객만 보이며, 번호는 목록에 나오지 않는다
+
+**공통**
+- [ ] 전화번호가 애플리케이션 로그·감사 로그 before/after·STOMP 이벤트·목록 응답에 나타나지 않는다(`FullScenarioIntegrationTest`)
+- [ ] 새 API가 `PermissionMatrixIntegrationTest`에 등록되어 있다
+- [ ] 관리자 알림·목록·모달이 다크 모드에서 토큰 색으로 보인다
+
+---
+
+## 11. 미결 사항
+
+| 항목 | 내용 |
+|---|---|
+| MTS WebView `tel:` 처리 | Android WebView는 `tel:`을 기본으로 처리하지 않음 → MTS 앱 `shouldOverrideUrlLoading`에서 `Intent.ACTION_DIAL`, iOS는 `decidePolicyFor`에서 `UIApplication.open`. MTS 협의 필요(미처리 시 버튼이 동작하지 않음) |
+| 안내 문구 준법 확인 | 휴대폰 번호 수집 목적·보관 기간 고지 문구(`CALLBACK_NOTICE`) 법무·준법 확인. 동의 체크가 필요하다는 의견이 나오면 화면에 체크박스 추가 |
+| 취소-재예약 반복 | 고객당 진행 중 1건이라 남용은 제한되지만, 취소·재예약 반복 횟수 제한(하루 N회)은 두지 않음. 운영 후 필요하면 추가 |
+| 시스템 메시지 문구 | 4-6 문구는 잠정. 현업 확인 후 확정 |
+| 통계 영향 | 예약으로 생긴 상담 건은 상담 건수·영업시간 외 건수에 포함되고, 채팅 첫 응답이 없으면 평균 첫 응답 시간에서는 빠진다(기존 규칙 그대로, 2026-12-22 확정). 콜백 전용 통계는 운영 후 필요하면 추가 |
+| 구현 시 함께 고칠 문서 | 요구서 v1.10(화면 구성·결정사항·개인정보·외부 확정 항목·변경 이력), 요구서 3-3(대기 건 자동 종료 예외), F-00 2장(시스템 메시지 종류)·5장(STOMP `CALLBACK_CHANGED`)·6장(오류 코드), F-05(시스템 메시지 종류·콜백 연동 종료·대기 건 자동 종료 예외), F-06(헤더), F-08(메뉴·하단 알림·`sidebar-mini`), F-09(고객 패널 예약 줄·목록 미리보기·예약 표시), F-10(예약으로 생긴 건의 `NEW_CASE`), F-14(설정 항목), F-15(감사 이벤트 3종), F-16(예약 전용 건의 `AUTO` 집계), `01_DB_스키마.md`, 진행계획 Step 19a·19b, `CLAUDE.md` Step 19 규칙, `수동_확인_체크리스트.md` |
+| 테스트 정리 | `ChatTestSupport.restore()`에서 `TB_CALLBACK`을 상담 건·고객·직원보다 먼저 삭제(FK) |
+| 구현 단계 | **19a** 전화 버튼 + 설정(대표번호·안내 문구) / **19b** 콜백 예약(DB·서비스·스케줄러·고객 시트·관리자 알림·목록) |

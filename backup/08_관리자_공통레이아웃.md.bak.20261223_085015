@@ -1,0 +1,130 @@
+# 08. 관리자 공통 레이아웃 (F-08)
+
+> 관련 요구서: 7-2-1 기능 및 권한, 7-2-2 공통 레이아웃
+> 선행: F-07
+
+---
+
+## 1. 화면
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ [≡] SK증권 채팅상담               김철수(MANAGER) [비밀번호 변경] [로그아웃]  │ ← 상단 바
+├──────────────────────────────────────────────────────────────────────────┤
+│ ⚠ 비밀번호 만료까지 5일 남았습니다. [변경하기]                       [×]   │ ← 만료 배너(조건부)
+├─────────────┬────────────────────────────────────────────────────────────┤
+│ 💬 상담 5명  │                                                            │
+│ 🔍 상담 검색  │                콘텐츠 영역                                  │
+│ ── MASTER ──│                                                            │
+│ 👥 고객/담당자│                                                            │
+│ 📝 상용구    │                                                            │
+│ 📊 통계      │                                                            │
+│ ⚙ 환경설정   │                                                            │
+│ 🔑 직원 계정  │                                                            │
+│ 📋 감사 로그  │                                                            │
+└─────────────┴────────────────────────────────────────────────────────────┘
+```
+
+### 1-1. 사이드바 메뉴
+
+| 메뉴 | URL | 권한 | 명세 |
+|---|---|---|---|
+| 상담 | `/admin/consult` | 전체 | F-09 |
+| 상담 검색 | `/admin/search` | 전체 | F-11 |
+| 고객/담당자 관리 | `/admin/customers` | `MASTER` | F-12 |
+| 상용구 관리 | `/admin/canned-replies` | `MASTER` | F-13 |
+| 통계 | `/admin/stats` | `MASTER` | F-16 |
+| 환경설정 | `/admin/settings` | `MASTER` | F-14 |
+| 직원 계정 | `/admin/manager` | `MASTER` | F-15 |
+| 감사 로그 | `/admin/audit-logs` | `MASTER` | F-15 |
+
+- `MANAGER`에게는 "MASTER" 구분선 이하 메뉴를 **렌더링하지 않음** (`sec:authorize="hasRole('MASTER')"`)
+- 서버에서도 `MASTER` 전용 URL(화면 + `/admin/api/` 하위 해당 API)에 `hasRole('MASTER')` 적용 → 403 화면/JSON
+- 현재 메뉴 활성 표시
+- "상담" 메뉴에 응답 필요 고객 수 배지 `N명` (F-10 3-2, 0이면 숨김)
+- 사이드바는 **항상 펼친 상태가 기본**. [≡]로 사용자가 직접 접을 수 있음 (상태 저장 안 함, 페이지 이동 시 다시 펼침)
+
+### 1-2. 상단 바
+
+| 요소 | 동작 |
+|---|---|
+| 화면 모드 | 라이트/다크 전환 버튼 (1-6) |
+| 사용자 영역 | 이름(역할) 표시 + [비밀번호 변경] [로그아웃] 버튼 (드롭다운 없이 상단 바에 바로 노출) |
+
+### 1-3. 만료 배너
+
+- 조건: F-07 2-4 (만료 7일 이내, `PASSWORD_EXPIRE_YN='Y'`)
+- [×]로 닫으면 `localStorage`에 오늘 날짜 저장 → 같은 날은 다시 표시 안 함, 다음 날 다시 표시
+- 문구: "비밀번호 만료까지 N일 남았습니다." + [변경하기] 링크
+
+### 1-4. 공통 JS (`static/admin/js/common.js`)
+
+- `api(method, url, body)`: `fetch` 래퍼
+  - CSRF 헤더 자동 첨부 (`<meta name="_csrf">`)
+  - 401 → `/admin/login?expired`로 이동
+  - 403 `PASSWORD_CHANGE_REQUIRED` → `/admin/password/change`
+  - 그 외 에러 → 응답 `message`로 토스트 (Bootstrap 5 Toast, `textContent`로 삽입)
+- `adminSocket`: `/admin/ws` STOMP 연결을 **레이아웃에서 1개만** 생성하고 모든 페이지가 공유
+  - `/user/queue/admin` 구독 (알림, F-10)
+  - 재연결 규칙은 F-06 3-6과 동일 간격
+- `escapeText`/`textContent` 헬퍼, 날짜 포맷 헬퍼
+
+### 1-5. 에러 화면
+
+- 403: "접근 권한이 없습니다" + [상담으로 이동]
+- 404/500: 일반 안내, 상세 원인 비노출
+
+### 1-6. 화면 모드 (라이트/다크)
+
+- Bootstrap 5.3 color mode(`<html data-bs-theme="light|dark">`) 사용. AdminLTE 4가 그대로 지원
+- 화면 톤은 리디자인 시안(블루 라이트/다크, `디자인/시안1/.../DESIGN_SPEC.md`). 색·글꼴·크기 토큰(`--accent`, `--bg-*`, `--text*` 등)은 `static/admin/css/tokens.css`에만, Bootstrap 변수 매핑과 컴포넌트 모양은 `static/admin/css/admin.css`에만 둔다. `theme.js`가 `data-theme`(토큰)와 `data-bs-theme`(Bootstrap)을 함께 설정
+- 기본값: OS 설정(`prefers-color-scheme`)을 따름. 상단 바 전환 버튼을 누르면 그 브라우저에 저장(`localStorage` `rsa.admin.theme`)되어 이후 OS 설정보다 우선
+- `static/admin/js/theme.js`를 모든 관리자 화면(레이아웃·로그인·강제 비밀번호 변경·에러 화면) `<head>`에서 CSS보다 먼저 로드 → 깜빡임 없음
+- 화면 CSS는 색상을 하드코딩하지 말고 Bootstrap 변수/유틸리티(`bg-body`, `text-body-secondary` 등)나 토큰 변수를 쓸 것
+
+---
+
+## 2. 데이터 / API
+
+| Method | Path | 설명 |
+|---|---|---|
+| GET | `/admin/api/me` | `{ managerId, loginId, name, role, passwordExpireDays }` (`passwordExpireDays` null = 배너 없음) |
+
+---
+
+## 3. 파일 구성
+
+```
+templates/admin/layout/default.html    // fragment 방식: layout(title, menu, content, scripts) — Layout Dialect 미사용
+templates/admin/fragments/*.html       // 화면 간 공용 조각 (예: password-form)
+templates/admin/pages/*.html           // 레이아웃 안 화면 (placeholder = 메뉴별 빈 페이지)
+templates/admin/error/403.html, 404.html, 500.html  // AdminErrorViewResolver가 /admin/** 오류에 사용
+static/admin/vendor/adminlte/{css,js}  // AdminLTE 4.0.0 로컬 배포 (dashboard와 동일 파일)
+static/admin/vendor/bootstrap/         // Bootstrap 5.3 bundle (토스트는 bootstrap.Toast)
+static/admin/vendor/bootstrap-icons/   // 아이콘 (bi-*)
+static/admin/vendor/fonts/             // Inter, Noto Sans KR (OFL, 로컬 파일)
+static/admin/vendor/stomp/             // sockjs, stompjs
+static/admin/css/tokens.css            // 디자인 토큰 (1-6)
+static/admin/css/admin.css             // Bootstrap 변수 매핑 + 컴포넌트 모양
+static/admin/js/theme.js               // 라이트/다크 (1-6), <head>에서 CSS보다 먼저 로드
+static/admin/js/common.js              // window.Admin = { api, toast, setText, escapeText, formatDateTime, formatDate, url }
+static/admin/js/admin-socket.js        // Admin.socket: STOMP 연결 1개 공유 (1-4)
+static/admin/js/notify.js              // 메뉴 배지·탭 제목·알림 토스트 (F-10)
+```
+
+- AdminLTE 3 → **4로 변경** (Step 4 결정): 참고 프로젝트 PreCheck Dashboard와 스택 통일, jQuery 불필요
+- 사이드바는 `sidebar-expand-sm` (화면 576px 미만에서만 자동 접힘 — 사내 PC 기준 항상 펼침)
+- 상단 바 사용자 영역의 이름은 세션 Principal, 배너용 만료 일수는 `/admin/api/me`(DB 최신값)
+
+---
+
+## 4. 수용 기준
+
+- [ ] OS가 다크 모드면 처음 접속 시 다크로 표시되고, 상단 바 버튼으로 전환하면 새로고침·다른 화면에서도 유지된다 (로그인·에러 화면 포함) — 수동 확인 (브라우저/실기)
+
+- [x] `MANAGER` 로그인 시 MASTER 메뉴가 보이지 않고, URL 직접 입력 시 403
+- [x] `MASTER` 로그인 시 모든 메뉴가 보인다
+- [x] 만료 7일 전 배너가 보이고, 닫으면 당일에는 다시 안 보인다 (서버 일수 계산은 테스트, 표시/닫기는 브라우저 수동 확인)
+- [x] 세션 만료 상태에서 API 호출 시 로그인 화면(`?expired`)으로 이동 (서버 401은 테스트, JS 이동은 브라우저 수동 확인)
+- [ ] 페이지를 옮겨도 STOMP 연결은 페이지마다 1개만 생성된다 (Step 8b `adminSocket`) — 수동 확인 (브라우저/실기)
+- [x] CDN 없이 사내망에서 AdminLTE 화면이 정상 표시된다

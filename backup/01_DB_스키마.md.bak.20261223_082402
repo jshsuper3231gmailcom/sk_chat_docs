@@ -1,0 +1,349 @@
+# 01. DB 스키마 (F-01)
+
+> 관련 요구서: 9장 DB 원칙, 5-3 고객정보 저장, 6장 계정 정책, 3-1 이미지 첨부(v1.7)
+> DB: PostgreSQL 전용. 명명 규칙만 PreCheck Dashboard 준용 (`TB_`, `SEQ_`, 대문자 컬럼)
+> DDL 파일 위치(권장): `src/main/resources/db/schema.sql`, 초기 데이터 `db/data.sql`
+> `schema.sql`은 test 프로필 재기동에 대비해 모든 `CREATE`에 `IF NOT EXISTS`를 붙인다 (아래 DDL과 구조는 동일)
+
+---
+
+## 1. 원칙
+
+| 항목 | 규칙 |
+|---|---|
+| PK | `BIGINT` + `SEQ_{테이블}` 시퀀스 (`DEFAULT nextval(...)`) |
+| 문자열 | `VARCHAR(n)`, 메시지 본문은 `TEXT` |
+| 시각 | `TIMESTAMPTZ` |
+| 논리값 | `CHAR(1)` `'Y'/'N'` (dashboard 관례 유지) |
+| 삭제 | 메시지/상담 건/고객/직원은 **물리 삭제 없음**. 공휴일·고객 메모만 물리 삭제 허용. 첨부 행(`TB_ATTACHMENT`)도 삭제 없음 (파일만 삭제) |
+| 보관 | 메시지·상담 이력 최소 5년 (파기 배치 없음). 첨부 **파일**만 `chat.attachment.retention-days`(기본 90일) 후 삭제 (F-18) |
+| 확장 | `pg_trgm` (본문 검색) — DBA 설치 확인 필요 |
+| 인코딩 | DB는 **UTF8** (운영 서버 로케일 EUC-KR과 무관). 아니면 앱 기동 실패 (`config/DbEncodingCheck`, `SHOW server_encoding`) |
+
+---
+
+## 2. ERD 요약
+
+```
+TB_MANAGER ─┬─< TB_MANAGER_PWD_HISTORY
+          ├─< TB_MANAGER_READ >── TB_CUSTOMER
+          └─< (ASSIGNEE) ────── TB_CUSTOMER ─┬─< TB_CONSULT_CASE ─< TB_MESSAGE
+                                              └─< TB_MESSAGE
+TB_CUSTOMER ─── TB_CUSTOMER_MEMO (고객당 0~1개, 마지막 저장 직원 → TB_MANAGER)
+TB_MESSAGE ─── TB_ATTACHMENT (MSG_TYPE='IMAGE' 메시지당 1개, 파일 본체는 디스크)
+TB_BIZ_HOUR, TB_HOLIDAY, TB_SETTING, TB_CANNED_REPLY, TB_AUDIT_LOG (독립)
+```
+
+---
+
+## 3. DDL
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- =========================================================
+-- 직원
+-- =========================================================
+CREATE SEQUENCE SEQ_MANAGER START 1;
+CREATE TABLE TB_MANAGER (
+    MANAGER_ID             BIGINT       NOT NULL DEFAULT nextval('SEQ_MANAGER'),
+    LOGIN_ID             VARCHAR(50)  NOT NULL,
+    PASSWORD             VARCHAR(200) NOT NULL,          -- BCrypt
+    MANAGER_NAME           VARCHAR(50)  NOT NULL,
+    DEPT_NAME            VARCHAR(100),                   -- 부서(자유 입력)
+    ROLE                 VARCHAR(20)  NOT NULL,          -- MASTER | MANAGER
+    STATUS               VARCHAR(10)  NOT NULL DEFAULT 'ACTIVE', -- ACTIVE | LOCKED | DISABLED
+    LOGIN_FAIL_COUNT     SMALLINT     NOT NULL DEFAULT 0,
+    LOCKED_AT            TIMESTAMPTZ,
+    PASSWORD_CHANGED_AT  TIMESTAMPTZ  NOT NULL,
+    PASSWORD_EXPIRE_YN   CHAR(1)      NOT NULL DEFAULT 'Y', -- 시드 admin만 'N'
+    FORCE_PWD_CHANGE_YN  CHAR(1)      NOT NULL DEFAULT 'Y',
+    LAST_LOGIN_AT        TIMESTAMPTZ,
+    CREATED_AT           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CREATED_BY           BIGINT,                         -- 생성한 MASTER (시드는 NULL)
+    UPDATED_AT           TIMESTAMPTZ,
+    CONSTRAINT PK_MANAGER PRIMARY KEY (MANAGER_ID),
+    CONSTRAINT UQ_MANAGER_LOGIN_ID UNIQUE (LOGIN_ID),
+    CONSTRAINT CK_MANAGER_ROLE CHECK (ROLE IN ('MASTER','MANAGER')),
+    CONSTRAINT CK_MANAGER_STATUS CHECK (STATUS IN ('ACTIVE','LOCKED','DISABLED'))
+);
+
+CREATE SEQUENCE SEQ_MANAGER_PWD_HISTORY START 1;
+CREATE TABLE TB_MANAGER_PWD_HISTORY (
+    PWD_HISTORY_ID  BIGINT       NOT NULL DEFAULT nextval('SEQ_MANAGER_PWD_HISTORY'),
+    MANAGER_ID        BIGINT       NOT NULL,
+    PASSWORD        VARCHAR(200) NOT NULL,   -- 변경 전/후 BCrypt 해시
+    CREATED_AT      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT PK_MANAGER_PWD_HISTORY PRIMARY KEY (PWD_HISTORY_ID),
+    CONSTRAINT FK_PWD_HISTORY_MANAGER FOREIGN KEY (MANAGER_ID) REFERENCES TB_MANAGER (MANAGER_ID)
+);
+CREATE INDEX IDX_PWD_HISTORY_MANAGER ON TB_MANAGER_PWD_HISTORY (MANAGER_ID, CREATED_AT DESC);
+
+-- =========================================================
+-- 고객 (= 대화방)
+-- =========================================================
+CREATE SEQUENCE SEQ_CUSTOMER START 1;
+CREATE TABLE TB_CUSTOMER (
+    CUSTOMER_ID             BIGINT       NOT NULL DEFAULT nextval('SEQ_CUSTOMER'),
+    MTS_ID                  VARCHAR(50)  NOT NULL,   -- 고객 고유 키
+    CUSTOMER_NAME           VARCHAR(100) NOT NULL,   -- 평문, 접속 시 덮어쓰기
+    ACCOUNT_NO_ENC          VARCHAR(500) NOT NULL,   -- DB용 SEED 암호문(Base64, IV 포함)
+    ACCOUNT_NO_HASH         VARCHAR(64)  NOT NULL,   -- HMAC-SHA256 hex (숫자만 정규화 후)
+    ASSIGNEE_MANAGER_ID       BIGINT,                  -- 현재 담당자 (NULL = 배정 중)
+    CUST_LAST_READ_MSG_ID   BIGINT       NOT NULL DEFAULT 0, -- 고객이 읽은 마지막 메시지
+    MANAGER_LAST_READ_MSG_ID  BIGINT       NOT NULL DEFAULT 0, -- 직원(누구든) 읽은 마지막 메시지 (고객 화면 '읽음'용)
+    FIRST_ACCESS_AT         TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    LAST_ACCESS_AT          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    LAST_MSG_ID             BIGINT,                  -- 목록 표시 최적화용 (선택)
+    CONSTRAINT PK_CUSTOMER PRIMARY KEY (CUSTOMER_ID),
+    CONSTRAINT UQ_CUSTOMER_MTS_ID UNIQUE (MTS_ID),
+    CONSTRAINT FK_CUSTOMER_ASSIGNEE FOREIGN KEY (ASSIGNEE_MANAGER_ID) REFERENCES TB_MANAGER (MANAGER_ID)
+);
+CREATE INDEX IDX_CUSTOMER_ASSIGNEE ON TB_CUSTOMER (ASSIGNEE_MANAGER_ID);
+CREATE INDEX IDX_CUSTOMER_ACCOUNT_HASH ON TB_CUSTOMER (ACCOUNT_NO_HASH);
+CREATE INDEX IDX_CUSTOMER_NAME_TRGM ON TB_CUSTOMER USING gin (CUSTOMER_NAME gin_trgm_ops);
+CREATE INDEX IDX_CUSTOMER_MTS_ID_TRGM ON TB_CUSTOMER USING gin (MTS_ID gin_trgm_ops);
+
+-- =========================================================
+-- 고객별 내부 메모 (고객당 1개, 직원 전용)
+-- =========================================================
+CREATE TABLE TB_CUSTOMER_MEMO (
+    CUSTOMER_ID   BIGINT        NOT NULL,
+    CONTENT       VARCHAR(4000) NOT NULL,   -- 1,000 코드포인트 제한은 앱에서 검증
+    UPDATED_BY    BIGINT        NOT NULL,   -- 마지막 저장 직원
+    UPDATED_AT    TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    CONSTRAINT PK_CUSTOMER_MEMO PRIMARY KEY (CUSTOMER_ID),
+    CONSTRAINT FK_MEMO_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES TB_CUSTOMER (CUSTOMER_ID),
+    CONSTRAINT FK_MEMO_UPDATED_BY FOREIGN KEY (UPDATED_BY) REFERENCES TB_MANAGER (MANAGER_ID)
+);
+
+-- =========================================================
+-- 상담 건
+-- =========================================================
+CREATE SEQUENCE SEQ_CONSULT_CASE START 1;
+CREATE TABLE TB_CONSULT_CASE (
+    CASE_ID                  BIGINT       NOT NULL DEFAULT nextval('SEQ_CONSULT_CASE'),
+    CUSTOMER_ID              BIGINT       NOT NULL,
+    STATUS                   VARCHAR(20)  NOT NULL,   -- WAITING | IN_PROGRESS | CLOSED
+    CREATED_BY_TYPE          VARCHAR(10)  NOT NULL,   -- CUSTOMER | MANAGER
+    AFTER_HOURS_YN           CHAR(1)      NOT NULL DEFAULT 'N', -- 영업시간 외 생성 여부
+    CREATED_AT               TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    FIRST_MSG_ID             BIGINT,                  -- 건의 첫 메시지 (구분선/스크롤 기준)
+    FIRST_RESPONSE_AT        TIMESTAMPTZ,             -- 첫 직원 답변 시각
+    FIRST_RESPONSE_MANAGER_ID  BIGINT,
+    FIRST_RESPONSE_BIZ_MIN   INTEGER,                 -- 영업시간 기준 첫 응답 소요(분), 답변 시점에 계산해 고정
+    LAST_CUST_MSG_AT         TIMESTAMPTZ,
+    LAST_MANAGER_MSG_AT        TIMESTAMPTZ,
+    CLOSED_AT                TIMESTAMPTZ,
+    CLOSE_TYPE               VARCHAR(10),             -- MANAGER | AUTO
+    CLOSED_BY_MANAGER_ID       BIGINT,                  -- 직원 종료 시 종료 처리자
+    CLOSE_ASSIGNEE_MANAGER_ID  BIGINT,                  -- 종료 시점 담당자 스냅샷 (통계 기준)
+    CONSTRAINT PK_CONSULT_CASE PRIMARY KEY (CASE_ID),
+    CONSTRAINT FK_CASE_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES TB_CUSTOMER (CUSTOMER_ID),
+    CONSTRAINT CK_CASE_STATUS CHECK (STATUS IN ('WAITING','IN_PROGRESS','CLOSED')),
+    CONSTRAINT CK_CASE_CREATED_BY CHECK (CREATED_BY_TYPE IN ('CUSTOMER','MANAGER')),
+    CONSTRAINT CK_CASE_CLOSE_TYPE CHECK (CLOSE_TYPE IS NULL OR CLOSE_TYPE IN ('MANAGER','AUTO'))
+);
+-- 고객당 열린 상담 건은 최대 1개
+CREATE UNIQUE INDEX UQ_CASE_OPEN_PER_CUSTOMER ON TB_CONSULT_CASE (CUSTOMER_ID) WHERE STATUS <> 'CLOSED';
+CREATE INDEX IDX_CASE_STATUS_CREATED ON TB_CONSULT_CASE (STATUS, CREATED_AT);
+CREATE INDEX IDX_CASE_CUSTOMER ON TB_CONSULT_CASE (CUSTOMER_ID, CASE_ID DESC);
+CREATE INDEX IDX_CASE_CLOSED_AT ON TB_CONSULT_CASE (CLOSED_AT);
+CREATE INDEX IDX_CASE_AUTO_CLOSE ON TB_CONSULT_CASE (LAST_MANAGER_MSG_AT) WHERE STATUS = 'IN_PROGRESS';
+
+-- =========================================================
+-- 메시지
+-- =========================================================
+CREATE SEQUENCE SEQ_MESSAGE START 1;
+CREATE TABLE TB_MESSAGE (
+    MSG_ID           BIGINT       NOT NULL DEFAULT nextval('SEQ_MESSAGE'),
+    CUSTOMER_ID      BIGINT       NOT NULL,      -- 대화방
+    CASE_ID          BIGINT       NOT NULL,
+    SENDER_TYPE      VARCHAR(10)  NOT NULL,      -- CUSTOMER | MANAGER | SYSTEM
+    SENDER_MANAGER_ID  BIGINT,                     -- MANAGER일 때 실제 발신 직원
+    CONTENT          TEXT         NOT NULL,      -- IMAGE는 고정 문구 '[사진]' (목록 미리보기·알림·검색용)
+    MSG_TYPE         VARCHAR(10)  NOT NULL DEFAULT 'TEXT', -- TEXT | IMAGE (F-18)
+    SYSTEM_TYPE      VARCHAR(20),                -- AFTER_HOURS | CASE_CLOSED (SYSTEM일 때)
+    CLIENT_MSG_ID    UUID,                       -- 클라이언트 생성 UUID (SYSTEM은 NULL)
+    CREATED_AT       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT PK_MESSAGE PRIMARY KEY (MSG_ID),
+    CONSTRAINT FK_MESSAGE_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES TB_CUSTOMER (CUSTOMER_ID),
+    CONSTRAINT FK_MESSAGE_CASE FOREIGN KEY (CASE_ID) REFERENCES TB_CONSULT_CASE (CASE_ID),
+    CONSTRAINT FK_MESSAGE_MANAGER FOREIGN KEY (SENDER_MANAGER_ID) REFERENCES TB_MANAGER (MANAGER_ID),
+    CONSTRAINT CK_MESSAGE_SENDER CHECK (SENDER_TYPE IN ('CUSTOMER','MANAGER','SYSTEM')),
+    CONSTRAINT CK_MESSAGE_TYPE CHECK (MSG_TYPE IN ('TEXT','IMAGE')),
+    CONSTRAINT UQ_MESSAGE_CLIENT_MSG_ID UNIQUE (CLIENT_MSG_ID)
+);
+CREATE INDEX IDX_MESSAGE_ROOM ON TB_MESSAGE (CUSTOMER_ID, MSG_ID DESC);
+CREATE INDEX IDX_MESSAGE_CASE ON TB_MESSAGE (CASE_ID, MSG_ID);
+CREATE INDEX IDX_MESSAGE_CREATED ON TB_MESSAGE (CREATED_AT);
+CREATE INDEX IDX_MESSAGE_SENDER_MANAGER ON TB_MESSAGE (SENDER_MANAGER_ID, CREATED_AT);
+CREATE INDEX IDX_MESSAGE_CONTENT_TRGM ON TB_MESSAGE USING gin (CONTENT gin_trgm_ops);
+
+-- =========================================================
+-- 첨부 (이미지, F-18) — 파일 본체는 chat.attachment.dir 아래에 암호화 저장, 여기는 메타데이터만
+-- =========================================================
+CREATE SEQUENCE SEQ_ATTACHMENT START 1;
+CREATE TABLE TB_ATTACHMENT (
+    ATTACH_ID     BIGINT       NOT NULL DEFAULT nextval('SEQ_ATTACHMENT'),
+    MSG_ID        BIGINT       NOT NULL,
+    CUSTOMER_ID   BIGINT       NOT NULL,      -- 대화방 (권한 검사·일일 건수)
+    STORED_PATH   VARCHAR(200) NOT NULL,      -- 첨부 디렉터리 기준 상대 경로 'yyyy/MM/{UUID}' (썸네일은 + '_t'), 구분자 '/'
+    MIME_TYPE     VARCHAR(20)  NOT NULL,      -- 재인코딩 후 형식 image/jpeg | image/png
+    SIZE_BYTES    BIGINT       NOT NULL,      -- 재인코딩 후 평문 크기
+    WIDTH         INTEGER      NOT NULL,
+    HEIGHT        INTEGER      NOT NULL,
+    SHA256        CHAR(64)     NOT NULL,      -- 재인코딩 후 평문 SHA-256 hex (복호화 후 무결성 확인)
+    CREATED_AT    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    DELETED_AT    TIMESTAMPTZ,                -- 보관 기간 만료로 파일을 삭제한 시각 (NULL = 파일 있음)
+    CONSTRAINT PK_ATTACHMENT PRIMARY KEY (ATTACH_ID),
+    CONSTRAINT UQ_ATTACHMENT_MSG UNIQUE (MSG_ID),
+    CONSTRAINT FK_ATTACHMENT_MESSAGE FOREIGN KEY (MSG_ID) REFERENCES TB_MESSAGE (MSG_ID),
+    CONSTRAINT FK_ATTACHMENT_CUSTOMER FOREIGN KEY (CUSTOMER_ID) REFERENCES TB_CUSTOMER (CUSTOMER_ID),
+    CONSTRAINT CK_ATTACHMENT_MIME CHECK (MIME_TYPE IN ('image/jpeg','image/png'))
+);
+CREATE INDEX IDX_ATTACHMENT_CUSTOMER ON TB_ATTACHMENT (CUSTOMER_ID, CREATED_AT);   -- 고객당 일일 건수
+CREATE INDEX IDX_ATTACHMENT_PURGE ON TB_ATTACHMENT (CREATED_AT) WHERE DELETED_AT IS NULL; -- 보관 기간 만료 배치
+
+-- =========================================================
+-- 직원별 읽음 위치 (관리자 안읽음 수 계산용)
+-- =========================================================
+CREATE TABLE TB_MANAGER_READ (
+    MANAGER_ID          BIGINT      NOT NULL,
+    CUSTOMER_ID       BIGINT      NOT NULL,
+    LAST_READ_MSG_ID  BIGINT      NOT NULL DEFAULT 0,
+    UPDATED_AT        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT PK_MANAGER_READ PRIMARY KEY (MANAGER_ID, CUSTOMER_ID)
+);
+
+-- =========================================================
+-- 환경설정
+-- =========================================================
+CREATE TABLE TB_BIZ_HOUR (
+    DAY_OF_WEEK  SMALLINT    NOT NULL,   -- 1=월 ... 7=일 (ISO)
+    OPEN_YN      CHAR(1)     NOT NULL,
+    START_TIME   TIME,                   -- OPEN_YN='Y'일 때 필수, 30분 단위
+    END_TIME     TIME,                   -- START_TIME < END_TIME
+    UPDATED_AT   TIMESTAMPTZ,
+    UPDATED_BY   BIGINT,
+    CONSTRAINT PK_BIZ_HOUR PRIMARY KEY (DAY_OF_WEEK)
+);
+
+CREATE TABLE TB_HOLIDAY (
+    HOLIDAY_DATE  DATE         NOT NULL,
+    HOLIDAY_NAME  VARCHAR(100) NOT NULL,
+    HOLIDAY_TYPE  VARCHAR(20)  NOT NULL,  -- PUBLIC | SUBSTITUTE | TEMPORARY | COMPANY
+    CREATED_AT    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CREATED_BY    BIGINT,
+    CONSTRAINT PK_HOLIDAY PRIMARY KEY (HOLIDAY_DATE),
+    CONSTRAINT CK_HOLIDAY_TYPE CHECK (HOLIDAY_TYPE IN ('PUBLIC','SUBSTITUTE','TEMPORARY','COMPANY'))
+);
+
+CREATE TABLE TB_SETTING (
+    SETTING_KEY    VARCHAR(50)  NOT NULL,  -- MSG_AFTER_HOURS | MSG_CASE_CLOSED
+    SETTING_VALUE  TEXT         NOT NULL,
+    UPDATED_AT     TIMESTAMPTZ,
+    UPDATED_BY     BIGINT,
+    CONSTRAINT PK_SETTING PRIMARY KEY (SETTING_KEY)
+);
+
+-- =========================================================
+-- 상용구
+-- =========================================================
+CREATE SEQUENCE SEQ_CANNED_REPLY START 1;
+CREATE TABLE TB_CANNED_REPLY (
+    REPLY_ID     BIGINT        NOT NULL DEFAULT nextval('SEQ_CANNED_REPLY'),
+    CATEGORY     VARCHAR(50)   NOT NULL,
+    TITLE        VARCHAR(20)   NOT NULL,
+    CONTENT      VARCHAR(4000) NOT NULL,   -- 1,000 코드포인트 제한은 앱에서 검증
+    SORT_ORDER   INTEGER       NOT NULL DEFAULT 0,
+    USE_YN       CHAR(1)       NOT NULL DEFAULT 'Y',
+    CREATED_AT   TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    CREATED_BY   BIGINT        NOT NULL,
+    UPDATED_AT   TIMESTAMPTZ,
+    UPDATED_BY   BIGINT,
+    CONSTRAINT PK_CANNED_REPLY PRIMARY KEY (REPLY_ID)
+);
+
+-- =========================================================
+-- 감사 로그
+-- =========================================================
+CREATE SEQUENCE SEQ_AUDIT_LOG START 1;
+CREATE TABLE TB_AUDIT_LOG (
+    AUDIT_LOG_ID     BIGINT       NOT NULL DEFAULT nextval('SEQ_AUDIT_LOG'),
+    EVENT_TYPE       VARCHAR(40)  NOT NULL,   -- F-15 이벤트 목록
+    ACTOR_TYPE       VARCHAR(10)  NOT NULL,   -- MANAGER | SYSTEM
+    ACTOR_MANAGER_ID   BIGINT,
+    ACTOR_LOGIN_ID   VARCHAR(50),             -- 로그인 실패 시 시도한 ID 포함
+    TARGET_TYPE      VARCHAR(20),             -- MANAGER | CUSTOMER | CASE | SETTING | HOLIDAY | CANNED_REPLY (메모는 CUSTOMER)
+    TARGET_ID        VARCHAR(100),            -- 대상 식별자 (LOGIN_ID, MTS_ID, CASE_ID 등)
+    BEFORE_VALUE     JSONB,                   -- 비밀번호/계좌번호 값은 절대 포함 금지
+    AFTER_VALUE      JSONB,
+    REASON           VARCHAR(500),
+    CLIENT_IP        VARCHAR(45),
+    CREATED_AT       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT PK_AUDIT_LOG PRIMARY KEY (AUDIT_LOG_ID)
+);
+CREATE INDEX IDX_AUDIT_CREATED ON TB_AUDIT_LOG (CREATED_AT DESC);
+CREATE INDEX IDX_AUDIT_EVENT ON TB_AUDIT_LOG (EVENT_TYPE, CREATED_AT DESC);
+CREATE INDEX IDX_AUDIT_ACTOR ON TB_AUDIT_LOG (ACTOR_MANAGER_ID, CREATED_AT DESC);
+```
+
+---
+
+## 4. 초기 데이터 (`data.sql`, 멱등)
+
+```sql
+INSERT INTO TB_BIZ_HOUR (DAY_OF_WEEK, OPEN_YN, START_TIME, END_TIME) VALUES
+ (1,'Y','09:00','18:00'),(2,'Y','09:00','18:00'),(3,'Y','09:00','18:00'),
+ (4,'Y','09:00','18:00'),(5,'Y','09:00','18:00'),(6,'N',NULL,NULL),(7,'N',NULL,NULL)
+ON CONFLICT (DAY_OF_WEEK) DO NOTHING;
+
+INSERT INTO TB_SETTING (SETTING_KEY, SETTING_VALUE) VALUES
+ ('MSG_AFTER_HOURS', '영업시간({영업시간})에 답변드립니다'),
+ ('MSG_CASE_CLOSED', '상담이 종료되었습니다. 추가 문의는 메시지를 남겨주세요')
+ON CONFLICT (SETTING_KEY) DO NOTHING;
+```
+
+- 시드 `MASTER` 계정(`admin`)은 SQL에 넣지 않는다. 애플리케이션 기동 시 secret 설정의 초기 비밀번호로 생성 (F-07)
+
+---
+
+## 5. 주요 쿼리 패턴 참고
+
+| 용도 | 패턴 |
+|---|---|
+| 열린 건 조회 | `WHERE CUSTOMER_ID=? AND STATUS<>'CLOSED'` (부분 유니크 인덱스 사용) |
+| 이력 페이징(이전) | `WHERE CUSTOMER_ID=? AND MSG_ID < ? ORDER BY MSG_ID DESC LIMIT 50` |
+| 놓친 메시지 | `WHERE CUSTOMER_ID=? AND MSG_ID > ? ORDER BY MSG_ID ASC` |
+| 직원 안읽음 수 | `COUNT(*) WHERE CUSTOMER_ID=? AND SENDER_TYPE='CUSTOMER' AND MSG_ID > COALESCE(TB_MANAGER_READ.LAST_READ_MSG_ID,0)` |
+| 고객 일일 첨부 수 | `COUNT(*) FROM TB_ATTACHMENT WHERE CUSTOMER_ID=? AND CREATED_AT >= 오늘 00:00(Asia/Seoul)` (고객 행 잠금 후) |
+| 첨부 만료 대상 | `WHERE DELETED_AT IS NULL AND CREATED_AT < now() - retention-days` (부분 인덱스) |
+| 자동 종료 대상 | `STATUS='IN_PROGRESS' AND LAST_MANAGER_MSG_AT <= now()-24h AND (LAST_CUST_MSG_AT IS NULL OR LAST_CUST_MSG_AT < LAST_MANAGER_MSG_AT)` |
+
+---
+
+## 6. 수용 기준
+
+- [x] `schema.sql`이 빈 PostgreSQL DB에서 오류 없이 실행된다
+- [x] `data.sql`을 두 번 실행해도 오류/중복이 없다
+- [x] 같은 고객에 `STATUS<>'CLOSED'` 상담 건을 2개 넣으려 하면 유니크 위반이 발생한다
+- [x] 같은 `CLIENT_MSG_ID`로 메시지를 2번 넣으려 하면 유니크 위반이 발생한다
+- [x] `pg_trgm` 인덱스가 생성된다
+- [x] 기존 로컬 DB(`TB_MESSAGE`에 `MSG_TYPE` 없음)에 `schema.sql`을 다시 실행하면 `MSG_TYPE`이 추가되고 기존 행은 `'TEXT'`가 된다 (F-18)
+- [x] 같은 `MSG_ID`로 첨부 행을 2번 넣으려 하면 유니크 위반이 발생한다 (F-18)
+
+### 기존 DB 반영 (F-18)
+
+- `TB_MESSAGE.MSG_TYPE`은 기존 테이블에 컬럼을 추가하는 변경이라 `CREATE TABLE IF NOT EXISTS`만으로는 반영되지 않는다 → `schema.sql`의 `TB_MESSAGE` 다음에 아래 문장을 함께 둔다 (재실행 안전)
+  ```sql
+  ALTER TABLE TB_MESSAGE ADD COLUMN IF NOT EXISTS MSG_TYPE VARCHAR(10) NOT NULL DEFAULT 'TEXT'
+      CONSTRAINT CK_MESSAGE_TYPE CHECK (MSG_TYPE IN ('TEXT','IMAGE'));
+  -- 컬럼이 이미 있으면 제약까지 통째로 건너뜀. DO 블록($)은 Spring ScriptUtils가 ';'로 잘라 버리므로 쓰지 않는다
+  ```
+- 운영은 DBA용 스크립트 `rsa_chat/scripts/db/20261215_attachment.sql`(컬럼·제약·`TB_ATTACHMENT`·시퀀스·인덱스)을 별도 전달. 컬럼 추가는 `DEFAULT` 상수라 PostgreSQL 11+에서 테이블 재작성 없음
+
+## 7. 미결 사항
+
+- `pg_trgm` 확장 운영 DB 설치 가능 여부 (DBA)
+- 스키마 관리 도구(Flyway 등) 도입 여부 — 기본은 `schema.sql` 수동 적용, 운영 반영은 DBA 절차를 따름

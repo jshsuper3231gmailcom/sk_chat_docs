@@ -1,0 +1,144 @@
+# 15. 직원 계정 관리 및 감사 로그 (F-15)
+
+> 관련 요구서: 6-2 계정 관리, 6-6 감사 로그, 7-2-8, 7-2-9
+> 선행: F-07, F-08
+> URL: `/admin/manager`, `/admin/audit-logs` (`MASTER` 전용, 같은 메뉴의 탭 2개)
+
+---
+
+## 1. 직원 계정 관리
+
+### 1-1. 화면
+
+```
+[계정 목록] [감사 로그]                                               ← 탭
+[아이디/이름 검색] [역할: 전체▼] [상태: 전체▼ 정상/잠김/비활성]          [+ 계정 생성]
+┌────────┬──────┬──────┬──────┬────────────┬──────┬────────┬──────────────────────────────┐
+│아이디  │ 이름 │ 부서 │ 역할 │ 최근 로그인  │ 상태 │담당 고객│ 관리                          │
+├────────┼──────┼──────┼──────┼────────────┼──────┼────────┼──────────────────────────────┤
+│kim01   │김철수│영업1 │MANAGER │12-10 08:55 │ 정상 │   43   │[수정][비밀번호 초기화][비활성화]│
+│lee02   │이영희│영업2 │MANAGER │12-09 17:20 │🔒잠김│   12   │[수정][잠금 해제][비활성화]     │
+│park03  │박민수│영업1 │MANAGER │11-01 09:00 │비활성│    5   │[수정][재활성화]               │
+└────────┴──────┴──────┴──────┴────────────┴──────┴────────┴──────────────────────────────┘
+```
+
+- 정렬: 상태(정상→잠김→비활성) → 이름. 페이징 없음(50명 규모)
+- 상태 "잠김"은 `STATUS='LOCKED'` 이고 5분 미경과일 때만 표시 (경과했으면 "정상"으로 표시 — 실제 해제는 다음 로그인 시)
+
+### 1-2. 계정 생성 팝업
+
+| 항목 | 규칙 |
+|---|---|
+| 아이디 | 필수, 4~50자, 영문 소문자/숫자/`.`/`_`, 중복 불가 |
+| 이름 | 필수, 1~50자 |
+| 부서 | 선택, 0~100자 자유 입력 |
+| 역할 | `MANAGER`(기본) / `MASTER` |
+| 임시 비밀번호 | 저장 시 서버가 정책(F-07 2-2)을 만족하는 12자 자동 생성 (Step 5: 별도 [자동 생성] 버튼 없이 생성 응답으로 받음, 혼동 문자 I/l/O/0/1 제외) |
+
+- 생성 완료 시 임시 비밀번호를 **한 번만** 팝업에 표시 + [복사] → 닫으면 다시 볼 수 없음
+- 생성 계정: `FORCE_PWD_CHANGE_YN='Y'`, `PASSWORD_EXPIRE_YN='Y'`, `PASSWORD_CHANGED_AT=now`
+- 임시 비밀번호는 `TB_MANAGER_PWD_HISTORY`에 적재하지 않음
+
+### 1-3. 수정 팝업
+
+- 수정 가능: 이름, 부서, 역할 (아이디 변경 불가)
+
+### 1-4. 관리 동작
+
+| 동작 | 조건 | 처리 |
+|---|---|---|
+| 비밀번호 초기화 | 비활성 아님 | 새 임시 비밀번호 자동 생성·1회 표시, `FORCE_PWD_CHANGE_YN='Y'`, `PASSWORD_CHANGED_AT=now`, 잠김이면 함께 해제 |
+| 잠금 해제 | `LOCKED` | `STATUS='ACTIVE'`, `LOGIN_FAIL_COUNT=0`, `LOCKED_AT=NULL` |
+| 비활성화 | `ACTIVE`/`LOCKED` | `STATUS='DISABLED'`. 담당 고객이 있으면 확인 팝업에 경고 + [고객/담당자 관리로 이동] 링크(`/admin/customers?assignee={managerId}`). **담당 고객 자동 해제 없음** |
+| 재활성화 | `DISABLED` | `STATUS='ACTIVE'`, `LOGIN_FAIL_COUNT=0` |
+
+- 계정 삭제 기능 없음
+- 비활성화된 직원의 기존 세션: 다음 요청 시 차단 — `ActiveManagerFilter`(관리자 체인, 권한 검사 앞)가 매 요청 `STATUS`를 DB로 재확인. 화면은 `/admin/login?expired`, API는 401
+- (Step 5 보완) 같은 필터가 역할·이름·강제 변경 상태도 DB 기준으로 세션 Principal에 반영 → 강등된 `MASTER`의 기존 세션은 다음 요청부터 `MANAGER` 권한, 비밀번호 초기화된 직원의 기존 세션은 변경 화면으로 이동. 잠김(`LOCKED`)은 기존 세션을 막지 않음
+
+### 1-5. 보호 규칙
+
+| 규칙 | 오류 문구 |
+|---|---|
+| `MASTER`는 **자기 자신**을 비활성화할 수 없음 | "본인 계정은 비활성화할 수 없습니다" |
+| `MASTER`는 **자기 자신의 역할**을 `MANAGER`로 바꿀 수 없음 | "본인 역할은 변경할 수 없습니다" |
+| 활성 `MASTER`가 1명뿐이면 그 계정의 비활성화/강등 불가 | "마지막 MASTER 계정입니다" |
+
+- 마지막 `MASTER` 판단은 트랜잭션 안에서 `SELECT ... FOR UPDATE`로 동시 처리 방지 (비활성 아닌 `MASTER` 행을 먼저 잠근 뒤 대상 행 잠금). "활성 MASTER" = `STATUS<>'DISABLED'`
+- 보호 규칙·상태 충돌(잠기지 않은 계정 잠금 해제 등)은 409 `CONFLICT` + 위 문구, 아이디 중복은 409 "이미 사용 중인 아이디입니다"
+
+---
+
+## 2. 감사 로그
+
+### 2-1. 기록 (`AuditLogService.record(...)`)
+
+- 업무 트랜잭션과 **같은 트랜잭션**에서 기록 (업무 롤백 시 같이 롤백)
+- 단, `LOGIN_FAIL`은 인증 실패 흐름에서 별도 트랜잭션(`REQUIRES_NEW`)
+- 기록 항목: 이벤트, 수행자(`ACTOR_TYPE`, `ACTOR_MANAGER_ID`, `ACTOR_LOGIN_ID`), 대상(`TARGET_TYPE`, `TARGET_ID`), 전후 값(JSONB), 사유, 클라이언트 IP, 시각
+- **비밀번호(평문/해시), 계좌번호, 메시지 본문은 절대 포함 금지**
+  - 강제 장치: before/after JSON에 금지 키(`password`/`pwd` 포함 키, `accountNo` 계열, `content`)가 있으면 기록 거부(예외). 상용구·안내 문구 본문은 `content` 대신 `text` 키 사용
+
+### 2-2. 이벤트 목록
+
+| 분류 | EVENT_TYPE | 발생 명세 |
+|---|---|---|
+| 계정 | `LOGIN_SUCCESS`, `LOGIN_FAIL` | F-07 |
+| 계정 | `PASSWORD_CHANGE`, `PASSWORD_RESET` | F-07, 본 문서 |
+| 계정 | `MANAGER_CREATE`, `MANAGER_UPDATE`, `MANAGER_LOCK`, `MANAGER_UNLOCK`, `MANAGER_DISABLE`, `MANAGER_ENABLE` | F-07, 본 문서 |
+| 상담 | `ASSIGNEE_CHANGE` (지정/변경/해제 통합, 변경 전후 담당자만 — 사유 없음) | F-12 |
+| 상담 | `CASE_CLOSE` (`closeType` MANAGER/AUTO) | F-05 |
+| 상담 | `CUSTOMER_MEMO_CREATE`, `CUSTOMER_MEMO_UPDATE`, `CUSTOMER_MEMO_DELETE` (before/after는 `length`만, 본문 금지) | F-09 |
+| 상담 | `ATTACHMENT_VIEW`(첨부 원본 열람), `ATTACHMENT_DOWNLOAD`(첨부 다운로드) — after `{attachId, msgId}`만, 썸네일은 기록 안 함 | F-18 |
+| 설정 | `BIZ_HOUR_UPDATE`, `HOLIDAY_CREATE`, `HOLIDAY_UPDATE`, `HOLIDAY_DELETE`, `HOLIDAY_COPY`, `MESSAGE_TEMPLATE_UPDATE` | F-14 |
+| 설정 | `CONTACT_SETTING_UPDATE` (고객센터 전화번호·콜백 예약 안내 문구) | F-19 |
+| 상용구 | `CANNED_CREATE`, `CANNED_UPDATE`, `CANNED_DELETE` | F-13 |
+
+### 2-3. 조회 화면 (`/admin/audit-logs`)
+
+```
+기간 [2026-12-03]~[2026-12-10]  분류 [전체▼]  이벤트 [전체▼]  수행자 [아이디]  대상 [      ] [조회]
+┌───────────────────┬──────────────┬────────┬──────────────┬──────────────────────┬────────────┐
+│ 시각               │ 이벤트        │ 수행자  │ 대상          │ 내용                  │ IP         │
+├───────────────────┼──────────────┼────────┼──────────────┼──────────────────────┼────────────┤
+│2026-12-10 14:02:11│ 담당자 변경   │ admin  │ 고객 hong123  │ 김철수 → 이영희                   │ 10.1.2.3 │
+│2026-12-10 09:00:02│ 상담 종료     │ 시스템  │ 상담 #71      │ 자동 종료              │ -          │
+└───────────────────┴──────────────┴────────┴──────────────┴──────────────────────┴────────────┘
+                                                    « 1 2 3 »  (50건씩)
+```
+
+- 기본 기간 최근 7일, 최대 1년
+- 이벤트명은 한글로 표시 (매핑 테이블은 코드 enum에 정의)
+- "내용"은 전후 값을 사람이 읽을 수 있게 요약, 행 클릭 시 전후 JSON 원문 펼침
+- 조회 전용 (수정/삭제 불가), 다운로드 없음
+
+---
+
+## 3. API (`MASTER` 전용)
+
+| Method | Path | 설명 |
+|---|---|---|
+| GET | `/admin/api/manager` | 목록 (`q`, `role`, `status`) — 담당 고객 수 포함 |
+| POST | `/admin/api/manager` | 생성 → `{ managerId, tempPassword }` |
+| PUT | `/admin/api/manager/{managerId}` | 이름/부서/역할 수정 |
+| POST | `/admin/api/manager/{managerId}/reset-password` | → `{ tempPassword }` |
+| POST | `/admin/api/manager/{managerId}/unlock` | 잠금 해제 |
+| POST | `/admin/api/manager/{managerId}/disable` | 비활성화 → 응답에 `assignedCustomerCount` |
+| POST | `/admin/api/manager/{managerId}/enable` | 재활성화 |
+| GET | `/admin/api/audit-logs` | `from`, `to`, `category`, `eventType`, `actor`, `target`, `page` |
+
+- `tempPassword`는 응답 본문에만 1회 포함, 로그 금지
+
+---
+
+## 4. 수용 기준
+
+- [x] 계정 생성 → 임시 비밀번호 1회 표시 → 해당 계정 첫 로그인 시 강제 변경
+- [x] 비밀번호 초기화 → 기존 비밀번호로 로그인 불가, 임시 비밀번호로 로그인 시 강제 변경
+- [x] 잠금 해제 즉시 로그인 가능
+- [x] 비활성화된 직원의 열린 세션은 다음 요청에서 로그인 화면으로 이동
+- [x] 담당 고객이 있는 직원 비활성화 시 경고가 나오고 담당은 그대로 유지
+- [x] 본인 비활성화/강등, 마지막 `MASTER` 비활성화/강등이 거부된다
+- [x] 2-2의 모든 이벤트가 발생 시 감사 로그에 남는다 (통합 테스트) — Step 5 시점: 계정 이벤트 전부. 상담·설정·상용구 이벤트는 해당 Step(8a·7·12·13)에서 검증
+- [x] 감사 로그 어떤 행에도 비밀번호/계좌번호/메시지 본문이 없다
+- [x] 감사 로그 화면에서 기간/이벤트/수행자 필터가 동작한다
